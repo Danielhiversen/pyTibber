@@ -1313,6 +1313,21 @@ async def test_rt_resubscribe_confirmed_disable_without_on_error_logs_and_stops(
     assert f"Home {HOME_ID} does not have real time consumption enabled" in caplog.text
 
 
+@pytest.fixture
+def home_in_utc_plus_two(home: tibber.TibberHome, tibber_connection: tibber.Tibber) -> tibber.TibberHome:
+    tibber_connection.time_zone = dt.timezone(dt.timedelta(hours=2))
+    return home
+
+
+@pytest.fixture
+def home_in_oslo(home: tibber.TibberHome, tibber_connection: tibber.Tibber) -> tibber.TibberHome:
+    try:
+        tibber_connection.time_zone = ZoneInfo("Europe/Oslo")
+    except ZoneInfoNotFoundError:
+        pytest.skip("No time zone database")
+    return home
+
+
 def _price_item(time: str, price: float | None, **details: Any) -> dict[str, Any]:  # noqa: ANN401
     """Return a Data API price item."""
     return {"time": time, "consumption": {"price": price, **details}}
@@ -1322,20 +1337,18 @@ def _interval(time: str, price: float) -> PriceInterval:
     return PriceInterval(start=dt.datetime.fromisoformat(time), consumption=PriceDetails(price=price))
 
 
-def _quarters(start: str, count: int) -> list[PriceInterval]:
+def _price_intervals(start: str, count: int) -> list[PriceInterval]:
     """Return `count` consecutive 15-minute intervals from `start`, priced by their position."""
     first = dt.datetime.fromisoformat(start)
     return [_interval((first + dt.timedelta(minutes=15 * index)).isoformat(), float(index)) for index in range(count)]
 
 
 async def test_update_prices_fetches_today_and_tomorrow(
-    home: tibber.TibberHome,
-    tibber_connection: tibber.Tibber,
+    home_in_utc_plus_two: tibber.TibberHome,
     mock_websession: MagicMock,
     frozen_clock: type[FixedDateTime],
 ) -> None:
     """Prices are fetched from the start of today, in the home's time zone, and parsed."""
-    tibber_connection.time_zone = dt.timezone(dt.timedelta(hours=2))
     mock_websession.request = AsyncMock(
         return_value=_json_response(
             {
@@ -1355,10 +1368,10 @@ async def test_update_prices_fetches_today_and_tomorrow(
     )
 
     with patch("tibber.home.dt.datetime", frozen_clock):
-        await home.update_prices()
+        await home_in_utc_plus_two.update_prices()
 
     assert mock_websession.request.await_args.kwargs["params"] == {"since": "2026-05-05T22:00:00Z"}
-    assert home.prices == [
+    assert home_in_utc_plus_two.prices == [
         PriceInterval(
             start=dt.datetime.fromisoformat("2026-05-06T00:00:00+02:00"),
             consumption=PriceDetails(price=0.45, subsidized_price=0.0, vat_percent=25.0),
@@ -1366,8 +1379,8 @@ async def test_update_prices_fetches_today_and_tomorrow(
         ),
         _interval("2026-05-06T00:15:00+02:00", 0.5),
     ]
-    assert home.currency == "EUR"
-    assert home.price_unit == "EUR/kWh"
+    assert home_in_utc_plus_two.currency == "EUR"
+    assert home_in_utc_plus_two.price_unit == "EUR/kWh"
 
 
 @pytest.mark.parametrize(
@@ -1396,93 +1409,83 @@ async def test_update_prices_raises_and_keeps_prices(
 
 
 async def test_update_prices_only_fetches_the_unknown_prices(
-    home: tibber.TibberHome,
+    home_in_utc_plus_two: tibber.TibberHome,
     tibber_connection: tibber.Tibber,
     monkeypatch: pytest.MonkeyPatch,
     frozen_clock: type[FixedDateTime],
 ) -> None:
     """Published prices never change, so a later update asks for what follows the known ones."""
-    tibber_connection.time_zone = dt.timezone(dt.timedelta(hours=2))
-    today = _quarters("2026-05-06T00:00:00+02:00", 4)
+    today = _price_intervals("2026-05-06T00:00:00+02:00", 4)
     yesterday = [_interval("2026-05-05T23:45:00+02:00", 9.0)]
-    home.prices = yesterday + today
+    home_in_utc_plus_two.prices = yesterday + today
     new = [_interval("2026-05-06T01:00:00+02:00", 5.0)]
     get_prices = AsyncMock(return_value=Prices(currency="NOK", intervals=new))
     monkeypatch.setattr(tibber_connection.data_api, "get_prices", get_prices)
     since = dt.datetime(2026, 5, 5, 23, 0, tzinfo=dt.UTC)
-    end = dt.datetime(2026, 5, 8, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=2)))
+    end = dt.datetime.fromisoformat("2026-05-08T00:00:00+02:00")
 
     with patch("tibber.home.dt.datetime", frozen_clock):
-        await home.update_prices()
+        await home_in_utc_plus_two.update_prices()
 
     get_prices.assert_awaited_once_with(HOME_ID, since, end)
-    assert home.prices == today + new
+    assert home_in_utc_plus_two.prices == today + new
 
 
 async def test_update_prices_fetches_nothing_when_the_prices_are_complete(
-    home: tibber.TibberHome,
-    tibber_connection: tibber.Tibber,
-    monkeypatch: pytest.MonkeyPatch,
+    home_in_utc_plus_two: tibber.TibberHome,
+    mock_websession: MagicMock,
     frozen_clock: type[FixedDateTime],
 ) -> None:
     """With today's and tomorrow's prices known there is nothing to fetch, but yesterday's prices go."""
-    tibber_connection.time_zone = dt.timezone(dt.timedelta(hours=2))
-    complete = _quarters("2026-05-06T00:00:00+02:00", 192)
-    home.prices = [_interval("2026-05-05T23:45:00+02:00", 9.0), *complete]
-    get_prices = AsyncMock()
-    monkeypatch.setattr(tibber_connection.data_api, "get_prices", get_prices)
+    complete = _price_intervals("2026-05-06T00:00:00+02:00", 192)
+    home_in_utc_plus_two.prices = [_interval("2026-05-05T23:45:00+02:00", 9.0), *complete]
 
     with patch("tibber.home.dt.datetime", frozen_clock):
-        await home.update_prices()
+        await home_in_utc_plus_two.update_prices()
 
-    get_prices.assert_not_awaited()
-    assert home.prices == complete
+    mock_websession.request.assert_not_called()
+    assert home_in_utc_plus_two.prices == complete
 
 
 async def test_update_prices_fetches_a_hole_in_the_known_prices_again(
-    home: tibber.TibberHome,
+    home_in_utc_plus_two: tibber.TibberHome,
     tibber_connection: tibber.Tibber,
     monkeypatch: pytest.MonkeyPatch,
     frozen_clock: type[FixedDateTime],
 ) -> None:
     """A price that was missed once is fetched again, together with what follows it."""
-    tibber_connection.time_zone = dt.timezone(dt.timedelta(hours=2))
-    known = _quarters("2026-05-06T00:00:00+02:00", 3)
+    known = _price_intervals("2026-05-06T00:00:00+02:00", 3)
     after_hole = [_interval("2026-05-06T01:00:00+02:00", 7.0)]
-    home.prices = known + after_hole
+    home_in_utc_plus_two.prices = known + after_hole
     new = [_interval("2026-05-06T00:45:00+02:00", 3.0), *after_hole]
     get_prices = AsyncMock(return_value=Prices(currency="NOK", intervals=new))
     monkeypatch.setattr(tibber_connection.data_api, "get_prices", get_prices)
 
     with patch("tibber.home.dt.datetime", frozen_clock):
-        await home.update_prices()
+        await home_in_utc_plus_two.update_prices()
 
     assert get_prices.await_args.args[1] == dt.datetime(2026, 5, 5, 22, 45, tzinfo=dt.UTC)
-    assert home.prices == known + new
+    assert home_in_utc_plus_two.prices == known + new
 
 
 async def test_update_prices_counts_the_intervals_of_a_summer_time_change(
-    home: tibber.TibberHome,
+    home_in_oslo: tibber.TibberHome,
     tibber_connection: tibber.Tibber,
     monkeypatch: pytest.MonkeyPatch,
     frozen_clock: type[FixedDateTime],
 ) -> None:
     """The day that summer time ends has 100 intervals, and the next one to fetch comes after them."""
-    try:
-        tibber_connection.time_zone = ZoneInfo("Europe/Oslo")
-    except ZoneInfoNotFoundError:
-        pytest.skip("No time zone database")
-    day = _quarters("2026-10-24T22:00:00+00:00", 100)
-    home.prices = day
+    day = _price_intervals("2026-10-24T22:00:00+00:00", 100)
+    home_in_oslo.prices = day
     get_prices = AsyncMock(return_value=Prices(currency="NOK", intervals=[]))
     monkeypatch.setattr(tibber_connection.data_api, "get_prices", get_prices)
 
     with patch("tibber.home.dt.datetime", frozen_clock):
         frozen_clock.current = dt.datetime(2026, 10, 25, 12, 0, tzinfo=dt.UTC)
-        await home.update_prices()
+        await home_in_oslo.update_prices()
 
     assert get_prices.await_args.args[1] == dt.datetime(2026, 10, 25, 23, 0, tzinfo=dt.UTC)
-    assert home.prices == day
+    assert home_in_oslo.prices == day
 
 
 async def test_update_prices_clears_prices_when_not_available(
@@ -1531,7 +1534,10 @@ async def test_current_price_data(
             "02:45": 2.0,
             "03:00": 4.0,
         }.items()
-    ] + [_interval("2026-05-07T02:30:00+00:00", 0.1)]
+    ] + [
+        PriceInterval(start=dt.datetime(2026, 5, 6, 4, tzinfo=dt.UTC), production=PriceDetails(price=0.2)),
+        _interval("2026-05-07T02:30:00+00:00", 0.1),
+    ]
 
     with patch("tibber.home.dt.datetime", frozen_clock):
         price, price_time, price_rank = home.current_price_data()
@@ -1576,12 +1582,16 @@ async def test_current_attributes(
     }
 
 
-async def test_current_attributes_without_prices(home: tibber.TibberHome) -> None:
+async def test_current_attributes_without_prices(
+    home: tibber.TibberHome,
+    frozen_clock: type[FixedDateTime],
+) -> None:
     """No prices today gives nothing, as zeros would look like real prices."""
     assert home.current_attributes() == {}
 
-    home.prices = [PriceInterval(start=dt.datetime(2026, 5, 6, tzinfo=dt.UTC), production=PriceDetails(price=1.0))]
-    assert home.current_attributes() == {}
+    home.prices = [PriceInterval(start=frozen_clock.current, production=PriceDetails(price=1.0))]
+    with patch("tibber.home.dt.datetime", frozen_clock):
+        assert home.current_attributes() == {}
 
 
 @pytest.mark.parametrize(
@@ -1611,7 +1621,7 @@ async def test_current_attributes_without_prices(home: tibber.TibberHome) -> Non
     ],
 )
 async def test_get_historic_price_data_averages_the_prices_of_each_period(
-    home: tibber.TibberHome,
+    home_in_utc_plus_two: tibber.TibberHome,
     tibber_connection: tibber.Tibber,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -1620,7 +1630,6 @@ async def test_get_historic_price_data_averages_the_prices_of_each_period(
     expected: list[tuple[str, float]],
 ) -> None:
     """The 15-minute prices are averaged per period of the home's time zone, and a period needs a price."""
-    tibber_connection.time_zone = dt.timezone(dt.timedelta(hours=2))
     intervals = [_interval(time, price) for time, price in prices]
     # A production price alone isn't a price to pay, so it doesn't make a period of its own.
     intervals.append(PriceInterval(start=dt.datetime(2026, 7, 1, tzinfo=dt.UTC), production=PriceDetails(price=9.0)))
@@ -1629,23 +1638,19 @@ async def test_get_historic_price_data_averages_the_prices_of_each_period(
     start = dt.datetime(2026, 4, 1, tzinfo=dt.UTC)
     end = dt.datetime(2026, 8, 1, tzinfo=dt.UTC)
 
-    entries = await home.get_historic_price_data(start, end, resolution)
+    entries = await home_in_utc_plus_two.get_historic_price_data(start, end, resolution)
 
     get_prices.assert_awaited_once_with(HOME_ID, start, end)
     assert entries == [{"time": time, "total": total} for time, total in expected]
-    assert home.prices == []
+    assert home_in_utc_plus_two.prices == []
 
 
 async def test_get_historic_price_data_tells_apart_the_hours_of_a_summer_time_change(
-    home: tibber.TibberHome,
+    home_in_oslo: tibber.TibberHome,
     tibber_connection: tibber.Tibber,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The hour that summer time ends is there twice, and must not become one period."""
-    try:
-        tibber_connection.time_zone = ZoneInfo("Europe/Oslo")
-    except ZoneInfoNotFoundError:
-        pytest.skip("No time zone database")
     intervals = [_interval("2026-10-25T00:00:00+00:00", 1.0), _interval("2026-10-25T01:00:00+00:00", 3.0)]
     monkeypatch.setattr(
         tibber_connection.data_api,
@@ -1654,7 +1659,7 @@ async def test_get_historic_price_data_tells_apart_the_hours_of_a_summer_time_ch
     )
     start = dt.datetime(2026, 10, 25, tzinfo=dt.UTC)
 
-    entries = await home.get_historic_price_data(start, start + dt.timedelta(days=1))
+    entries = await home_in_oslo.get_historic_price_data(start, start + dt.timedelta(days=1))
 
     assert entries == [
         {"time": "2026-10-25T02:00:00+02:00", "total": 1.0},

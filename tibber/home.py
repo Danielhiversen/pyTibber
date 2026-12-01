@@ -15,7 +15,7 @@ import aiohttp
 from gql import gql
 
 from .const import CURRENCY_BY_COUNTRY, RESOLUTION_DAILY, RESOLUTION_HOURLY, RESOLUTION_MONTHLY, RESOLUTION_WEEKLY
-from .data_api import PRICE_INTERVAL
+from .data_api import PRICE_INTERVAL_DURATION
 from .exceptions import (
     HttpExceptionError,
     PricesNotAvailableError,
@@ -49,12 +49,20 @@ MIN_REQUESTED_CONSUMPTION_HOURS: int = 3
 RESUBSCRIBE_MAX_ATTEMPTS: int = 5
 
 
+def _start_of_day(day: dt.date, time_zone: dt.tzinfo | None) -> dt.datetime:
+    return dt.datetime.combine(day, dt.time(), tzinfo=time_zone)
+
+
 def _price_period_start(local_start: dt.datetime, resolution: str) -> dt.datetime:
     """Return the start of the hour, day or month that a time in the home's time zone is in."""
     if resolution == RESOLUTION_HOURLY:
         return local_start.replace(minute=0, second=0, microsecond=0)
-    day = dt.datetime.combine(local_start.date(), dt.time(), tzinfo=local_start.tzinfo)
+    day = _start_of_day(local_start.date(), local_start.tzinfo)
     return day if resolution == RESOLUTION_DAILY else day.replace(day=1)
+
+
+def _mean_price(prices: list[float]) -> float:
+    return round(sum(prices) / len(prices), 4) if prices else 0.0
 
 
 class HourlyData:
@@ -270,7 +278,7 @@ class TibberHome:
                 continue
             if interval.start != expected:
                 break
-            expected += PRICE_INTERVAL
+            expected += PRICE_INTERVAL_DURATION
         return expected
 
     async def update_prices(self) -> None:
@@ -282,13 +290,14 @@ class TibberHome:
 
         A home without prices gets no prices, other errors are raised and the known prices are kept.
         """
-        today = dt.datetime.now(self._tibber_control.time_zone).date()
-        start = dt.datetime.combine(today, dt.time(), tzinfo=self._tibber_control.time_zone)
-        end = dt.datetime.combine(today + dt.timedelta(days=2), dt.time(), tzinfo=self._tibber_control.time_zone)
+        time_zone = self._tibber_control.time_zone
+        today = dt.datetime.now(time_zone).date()
+        start = _start_of_day(today, time_zone)
+        end = _start_of_day(today + dt.timedelta(days=2), time_zone)
         since = self._first_unknown_price_start(start)
         known = [interval for interval in self.prices if start <= interval.start < since]
         try:
-            new = await self.get_prices(since, end) if since < end else []
+            new = await self.get_prices(since, end)
         except PricesNotAvailableError as err:
             _LOGGER.debug("No prices for home %s: %s", self._home_id, err)
             self.prices = []
@@ -435,20 +444,20 @@ class TibberHome:
         """Return the prices for the current 15-minute interval."""
         now = dt.datetime.now(dt.UTC)
         for interval in self.prices:
-            if interval.start <= now < interval.start + PRICE_INTERVAL:
+            if interval.start <= now < interval.start + PRICE_INTERVAL_DURATION:
                 return interval
         return None
 
     def current_price_data(self) -> tuple[float | None, dt.datetime | None, float | None]:
         """Return the current consumption price, its start time and its rank (0-1] among today's prices."""
         interval = self.current_price_interval
-        if interval is None or interval.consumption is None or (price := interval.consumption.price) is None:
+        if interval is None or (price := interval.consumption_price) is None:
             return None, None, None
         price_time = self._local_start(interval)
         prices_today = sorted(
-            consumption.price
+            other_price
             for other in self.prices_for_day(price_time.date())
-            if (consumption := other.consumption) is not None and consumption.price is not None
+            if (other_price := other.consumption_price) is not None
         )
         rank = (prices_today.index(price) + 1) / len(prices_today)
         return round(price, 4), price_time, rank
@@ -813,21 +822,14 @@ class TibberHome:
         resolution = resolution.upper()
         if resolution not in {RESOLUTION_HOURLY, RESOLUTION_DAILY, RESOLUTION_MONTHLY}:
             raise ValueError(f"Unsupported resolution {resolution}, use HOURLY, DAILY or MONTHLY")
-        periods: dict[dt.datetime, list[float]] = {}
-        # The intervals are sorted, so the periods are as well. Their start in UTC tells apart the two
-        # hours that a change from summer time repeats.
+        periods: dict[str, list[float]] = {}
         for interval in await self.get_prices(start, end):
-            if interval.consumption is None or interval.consumption.price is None:
+            if (price := interval.consumption_price) is None:
                 continue
             period_start = _price_period_start(self._local_start(interval), resolution)
-            periods.setdefault(period_start.astimezone(dt.UTC), []).append(interval.consumption.price)
-        return [
-            {
-                "time": period_start.astimezone(self._tibber_control.time_zone).isoformat(),
-                "total": round(sum(prices) / len(prices), 4),
-            }
-            for period_start, prices in periods.items()
-        ]
+            # The offset distinguishes the repeated hour when summer time ends.
+            periods.setdefault(period_start.isoformat(), []).append(price)
+        return [{"time": time, "total": _mean_price(prices)} for time, prices in periods.items()]
 
     def current_attributes(self) -> dict[str, float]:
         """Return today's max, average and min consumption price.
@@ -839,9 +841,9 @@ class TibberHome:
         prices: list[float] = []
         periods: dict[str, list[float]] = {"off_peak_1": [], "peak": [], "off_peak_2": []}
         for interval in self.prices_for_day(today):
-            if interval.consumption is None or interval.consumption.price is None:
+            if (price := interval.consumption_price) is None:
                 continue
-            price = round(interval.consumption.price, 4)
+            price = round(price, 4)
             hour = self._local_start(interval).hour
             period = "off_peak_1" if hour < 8 else "peak" if hour < 20 else "off_peak_2"  # noqa: PLR2004
             periods[period].append(price)
@@ -849,12 +851,9 @@ class TibberHome:
         if not prices:
             return {}
 
-        def _average(values: list[float]) -> float:
-            return round(sum(values) / len(values), 4) if values else 0.0
-
         return {
             "max_price": max(prices),
-            "avg_price": _average(prices),
+            "avg_price": _mean_price(prices),
             "min_price": min(prices),
-            **{period: _average(values) for period, values in periods.items()},
+            **{period: _mean_price(values) for period, values in periods.items()},
         }

@@ -7,7 +7,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tibber.data_api import PriceDetails, PriceInterval, TibberDataAPI, TibberDevice
+from tibber.data_api import (
+    PriceDetails,
+    PriceInterval,
+    TibberDataAPI,
+    TibberDevice,
+    _calculate_429_wait_time,
+    _parse_retry_after,
+)
 from tibber.exceptions import (
     FatalHttpExceptionError,
     InsufficientScopeError,
@@ -15,6 +22,9 @@ from tibber.exceptions import (
     RateLimitExceededError,
 )
 from tibber.token_manager import TokenManager
+
+PRICES_URL = "https://data-api.tibber.com/v1/homes/home-1/prices"
+PRICE_START = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
 
 
 @pytest.fixture
@@ -27,6 +37,14 @@ def data_api() -> TibberDataAPI:
         websession=websession,
         user_agent="test-agent",
     )
+
+
+@pytest.fixture
+def mock_request(data_api: TibberDataAPI, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Capture HTTP requests made by the Data API client."""
+    mock = AsyncMock()
+    monkeypatch.setattr(data_api.websession, "request", mock)
+    return mock
 
 
 @pytest.mark.asyncio
@@ -149,8 +167,6 @@ async def test_get_all_devices_flattens_device_lists(
         _method: str,
         endpoint: str,
         _params: dict[str, Any] | None = None,
-        _retry: int = 3,
-        _rate_limit_attempt: int = 0,
     ) -> dict[str, Any]:
         if endpoint == "/v1/homes":
             return homes_payload
@@ -191,9 +207,6 @@ def test_tibber_device_properties_match_payload() -> None:
     assert [sensor.id for sensor in device.sensors] == ["sensor-1"]
 
 
-PRICES_URL = "https://data-api.tibber.com/v1/homes/home-1/prices"
-
-
 def _response(payload: dict[str, Any], status: int = 200, headers: dict[str, str] | None = None) -> MagicMock:
     response = MagicMock(status=status, content_type="application/json", headers=headers or {})
     response.json = AsyncMock(return_value=payload)
@@ -210,23 +223,23 @@ def _page(times: list[str], next_link: str | None = None) -> MagicMock:
     )
 
 
-def _quarters(start: str, count: int) -> list[str]:
+def _quarter_start_strings(start: str, count: int) -> list[str]:
     first = dt.datetime.fromisoformat(start)
     return [(first + dt.timedelta(minutes=15 * index)).isoformat() for index in range(count)]
 
 
 @pytest.mark.asyncio
-async def test_get_prices_pages_forward_until_end(data_api: TibberDataAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_prices_pages_forward_until_end(data_api: TibberDataAPI, mock_request: AsyncMock) -> None:
     """Request from `start` in UTC, follow relative `next` links and stop at `end`."""
     start = dt.datetime(2026, 10, 25, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=2)))
     end = start + dt.timedelta(hours=49)
-    request = AsyncMock(
-        side_effect=[
-            _page(_quarters("2026-10-24T22:00:00+00:00", 192), "/v1/homes/home-1/prices?since=2026-10-26T22%3A00Z"),
-            _page(_quarters("2026-10-26T22:00:00+00:00", 96), "/v1/homes/home-1/prices?since=later"),
-        ],
-    )
-    monkeypatch.setattr(data_api.websession, "request", request)
+    mock_request.side_effect = [
+        _page(
+            _quarter_start_strings("2026-10-24T22:00:00+00:00", 192),
+            "/v1/homes/home-1/prices?since=2026-10-26T22%3A00Z",
+        ),
+        _page(_quarter_start_strings("2026-10-26T22:00:00+00:00", 96), "/v1/homes/home-1/prices?since=later"),
+    ]
 
     prices = await data_api.get_prices("home-1", start, end)
 
@@ -237,7 +250,7 @@ async def test_get_prices_pages_forward_until_end(data_api: TibberDataAPI, monke
         consumption=PriceDetails(price=1.0),
     )
     assert prices.intervals[-1].start == dt.datetime(2026, 10, 26, 22, 45, tzinfo=dt.UTC)
-    assert [(c.args, c.kwargs["params"]) for c in request.await_args_list] == [
+    assert [(c.args, c.kwargs["params"]) for c in mock_request.await_args_list] == [
         (("GET", PRICES_URL), {"since": "2026-10-24T22:00:00Z"}),
         (("GET", f"{PRICES_URL}?since=2026-10-26T22%3A00Z"), None),
     ]
@@ -246,38 +259,54 @@ async def test_get_prices_pages_forward_until_end(data_api: TibberDataAPI, monke
 @pytest.mark.asyncio
 async def test_get_prices_stops_at_unpublished_prices(
     data_api: TibberDataAPI,
-    monkeypatch: pytest.MonkeyPatch,
+    mock_request: AsyncMock,
 ) -> None:
     """An empty page at the present means newer prices aren't published, so stop."""
     start = dt.datetime.now(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     link = f"{PRICES_URL}?since=tomorrow"
-    request = AsyncMock(
-        side_effect=[_page(_quarters(start.isoformat(), 96), link), _page([], link), _page([], link)],
-    )
-    monkeypatch.setattr(data_api.websession, "request", request)
+    mock_request.side_effect = [_page(_quarter_start_strings(start.isoformat(), 96), link), _page([], link)]
 
     prices = await data_api.get_prices("home-1", start, start + dt.timedelta(days=2))
 
     assert len(prices.intervals) == 96
-    assert request.await_count == 2
+    assert mock_request.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_get_prices_skips_gaps_in_history(data_api: TibberDataAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_prices_skips_gaps_in_history(data_api: TibberDataAPI, mock_request: AsyncMock) -> None:
     """An empty page in the past is a gap, and its `next` link skips ahead."""
     start = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
-    request = AsyncMock(
-        side_effect=[
-            _page([], f"{PRICES_URL}?since=2020-01-05T00%3A00Z"),
-            _page(_quarters("2020-01-05T00:00:00+00:00", 4)),
-        ],
-    )
-    monkeypatch.setattr(data_api.websession, "request", request)
+    mock_request.side_effect = [
+        _page([], f"{PRICES_URL}?since=2020-01-05T00%3A00Z"),
+        _page(_quarter_start_strings("2020-01-05T00:00:00+00:00", 4)),
+    ]
 
     prices = await data_api.get_prices("home-1", start, start + dt.timedelta(days=7))
 
     assert [interval.start.day for interval in prices.intervals] == [5, 5, 5, 5]
-    assert request.await_count == 2
+    assert mock_request.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_prices_resolves_next_link_against_current_page(
+    data_api: TibberDataAPI,
+    mock_request: AsyncMock,
+) -> None:
+    """A query-only link refers to the path of the page that returned it."""
+    page_url = f"{PRICES_URL}/history"
+    mock_request.side_effect = [
+        _page([PRICE_START.isoformat()], f"{page_url}?page=2"),
+        _page([(PRICE_START + dt.timedelta(minutes=15)).isoformat()], "?page=3"),
+        _page([]),
+    ]
+
+    await data_api.get_prices("home-1", PRICE_START, PRICE_START + dt.timedelta(days=1))
+
+    assert [call.args[1] for call in mock_request.await_args_list] == [
+        PRICES_URL,
+        f"{page_url}?page=2",
+        f"{page_url}?page=3",
+    ]
 
 
 @pytest.mark.asyncio
@@ -290,53 +319,45 @@ async def test_get_prices_rejects_naive_times(data_api: TibberDataAPI) -> None:
 @pytest.mark.asyncio
 async def test_get_prices_rejects_links_to_other_origins(
     data_api: TibberDataAPI,
-    monkeypatch: pytest.MonkeyPatch,
+    mock_request: AsyncMock,
 ) -> None:
     """Keep authenticated pagination requests on the Data API origin."""
-    start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
-    request = AsyncMock(return_value=_page(_quarters(start.isoformat(), 1), "https://example.com/prices"))
-    monkeypatch.setattr(data_api.websession, "request", request)
+    mock_request.side_effect = [_page([PRICE_START.isoformat()], "https://example.com/prices")]
 
     with pytest.raises(FatalHttpExceptionError, match="another origin") as error:
-        await data_api.get_prices("home-1", start, start + dt.timedelta(days=1))
+        await data_api.get_prices("home-1", PRICE_START, PRICE_START + dt.timedelta(days=1))
 
     assert error.value.extension_code == "INVALID_NEXT_LINK"
-    assert request.await_count == 1
+    assert [call.args for call in mock_request.await_args_list] == [("GET", PRICES_URL)]
 
 
 @pytest.mark.asyncio
 async def test_get_prices_without_a_range_makes_no_request(
     data_api: TibberDataAPI,
-    monkeypatch: pytest.MonkeyPatch,
+    mock_request: AsyncMock,
 ) -> None:
     """An `end` that is not after `start` is an empty range."""
-    request = AsyncMock()
-    monkeypatch.setattr(data_api.websession, "request", request)
-    start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
-
-    for end in (start, start - dt.timedelta(days=1)):
-        prices = await data_api.get_prices("home-1", start, end)
+    for end in (PRICE_START, PRICE_START - dt.timedelta(days=1)):
+        prices = await data_api.get_prices("home-1", PRICE_START, end)
         assert prices.intervals == []
 
-    request.assert_not_awaited()
+    mock_request.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_get_prices_warns_when_the_page_limit_is_reached(
     data_api: TibberDataAPI,
-    monkeypatch: pytest.MonkeyPatch,
+    mock_request: AsyncMock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Pages that keep linking on without reaching `end` must not end silently."""
-    start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
     # A day needs one page, and the limit adds a margin of five for gaps in the price history.
-    request = AsyncMock(side_effect=[_page(_quarters(start.isoformat(), 1), f"{PRICES_URL}?since=more")] * 6)
-    monkeypatch.setattr(data_api.websession, "request", request)
+    mock_request.side_effect = [_page([PRICE_START.isoformat()], f"{PRICES_URL}?since=more") for _ in range(6)]
     caplog.set_level("WARNING", logger="tibber.data_api")
 
-    prices = await data_api.get_prices("home-1", start, start + dt.timedelta(days=1))
+    prices = await data_api.get_prices("home-1", PRICE_START, PRICE_START + dt.timedelta(days=1))
 
-    assert request.await_count == 6
+    assert mock_request.await_count == 6
     assert len(prices.intervals) == 1
     assert "stopped after 6 price pages" in caplog.text
 
@@ -344,12 +365,11 @@ async def test_get_prices_warns_when_the_page_limit_is_reached(
 @pytest.mark.asyncio
 async def test_get_prices_warns_about_malformed_items(
     data_api: TibberDataAPI,
-    monkeypatch: pytest.MonkeyPatch,
+    mock_request: AsyncMock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Items that aren't valid prices are skipped, loudly, instead of looking like missing prices."""
-    start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
-    page = _response(
+    mock_request.return_value = _response(
         {
             "currency": "NOK",
             "items": [
@@ -360,12 +380,11 @@ async def test_get_prices_warns_about_malformed_items(
             ],
         },
     )
-    monkeypatch.setattr(data_api.websession, "request", AsyncMock(return_value=page))
     caplog.set_level("WARNING", logger="tibber.data_api")
 
-    prices = await data_api.get_prices("home-1", start, start + dt.timedelta(days=1))
+    prices = await data_api.get_prices("home-1", PRICE_START, PRICE_START + dt.timedelta(days=1))
 
-    assert [interval.start for interval in prices.intervals] == [start]
+    assert [interval.start for interval in prices.intervals] == [PRICE_START]
     assert "skipped 3 malformed price items" in caplog.text
 
 
@@ -379,37 +398,50 @@ async def test_get_prices_warns_about_malformed_items(
 )
 async def test_get_prices_maps_forbidden_errors(
     data_api: TibberDataAPI,
-    monkeypatch: pytest.MonkeyPatch,
+    mock_request: AsyncMock,
     payload: dict[str, Any],
     error: type[Exception],
 ) -> None:
     """A 403 is either no prices for the home, or a missing scope."""
     response = _response(payload, status=403)
     response.content_type = "application/problem+json"
-    monkeypatch.setattr(data_api.websession, "request", AsyncMock(return_value=response))
-    start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    mock_request.return_value = response
 
     with pytest.raises(error, match=payload["detail"]):
-        await data_api.get_prices("home-1", start, start + dt.timedelta(days=1))
+        await data_api.get_prices("home-1", PRICE_START, PRICE_START + dt.timedelta(days=1))
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_attempts_are_per_request(data_api: TibberDataAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_rate_limit_attempts_are_per_request(data_api: TibberDataAPI, mock_request: AsyncMock) -> None:
     """An exhausted rate limit budget must not leak into the next request."""
-    request = AsyncMock(
-        side_effect=[
-            *[_response({}, status=429, headers={"Retry-After": "0"}) for _ in range(4)],
-            _response({"homes": []}),
-        ],
-    )
-    monkeypatch.setattr(data_api.websession, "request", request)
+    mock_request.side_effect = [
+        *[_response({}, status=429, headers={"Retry-After": "0"}) for _ in range(4)],
+        _response({"homes": []}),
+    ]
 
     with patch("tibber.data_api.asyncio.sleep", AsyncMock()):
         with pytest.raises(RateLimitExceededError):
             await data_api.get_homes()
         assert await data_api.get_homes() == []
 
-    assert request.await_count == 5
+    assert mock_request.await_count == 5
+
+
+@pytest.mark.asyncio
+async def test_rate_limits_and_timeouts_use_separate_retries(data_api: TibberDataAPI, mock_request: AsyncMock) -> None:
+    """A 429 releases its response while waiting and preserves the transport retries."""
+    limited = _response({}, status=429, headers={"Retry-After": "0"})
+    limited.closed = False
+    mock_request.side_effect = [TimeoutError(), limited, TimeoutError(), TimeoutError(), _response({"homes": []})]
+
+    def check_closed_before_wait(_seconds: float) -> None:
+        limited.close.assert_called_once()
+
+    with patch("tibber.data_api.asyncio.sleep", side_effect=check_closed_before_wait) as sleep:
+        assert await data_api.get_homes() == []
+
+    sleep.assert_awaited_once()
+    assert mock_request.await_count == 5
 
 
 @pytest.mark.parametrize(
@@ -422,11 +454,12 @@ async def test_rate_limit_attempts_are_per_request(data_api: TibberDataAPI, monk
         ("1e999", None),
         ("nan", None),
         ("not a date", None),
+        ("2026-01-01T00:00:00Z", None),
     ],
 )
-def test_parse_retry_after_seconds(retry_after: str, expected: float | None) -> None:
+def test_parse_retry_after(retry_after: str, expected: float | None) -> None:
     """Retry-After in seconds is never negative, and a value that isn't a finite wait is no wait at all."""
-    assert TibberDataAPI._parse_retry_after(retry_after) == expected  # noqa: SLF001
+    assert _parse_retry_after(retry_after) == expected
 
 
 def test_parse_retry_after_http_date() -> None:
@@ -434,13 +467,10 @@ def test_parse_retry_after_http_date() -> None:
     # The header has whole seconds, which takes up to a second off the wait.
     retry_at = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=30)
 
-    assert TibberDataAPI._parse_retry_after(format_datetime(retry_at, usegmt=True)) == pytest.approx(  # noqa: SLF001
-        30,
-        abs=1.5,
-    )
-    assert TibberDataAPI._parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") == 0.0  # noqa: SLF001
+    assert _parse_retry_after(format_datetime(retry_at, usegmt=True)) == pytest.approx(30, abs=1.5)
+    assert _parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") == 0.0
 
 
-def test_infinite_retry_after_falls_back_to_backoff(data_api: TibberDataAPI) -> None:
+def test_infinite_retry_after_falls_back_to_backoff() -> None:
     """A Retry-After that can't be used must not break the wait calculation."""
-    assert 1.0 <= data_api._calculate_429_wait_time("inf", 0) <= 31.0  # noqa: SLF001
+    assert 1.0 <= _calculate_429_wait_time("inf", 0) <= 31.0
