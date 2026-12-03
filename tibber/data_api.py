@@ -5,16 +5,22 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import math
 import random
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, NoReturn, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, NoReturn, TypeAlias
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
 from .const import DATA_API_ENDPOINT, DEFAULT_TIMEOUT, USERINFO_ENDPOINT, __version__
 from .exceptions import (
     FatalHttpExceptionError,
+    InsufficientScopeError,
     InvalidLoginError,
+    PricesNotAvailableError,
     RateLimitExceededError,
     RetryableHttpExceptionError,
     UserAgentMissingError,
@@ -27,8 +33,127 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 MAX_RATE_LIMIT_ATTEMPTS = 2
+PRICES_NOT_AVAILABLE_ERROR_TYPE = "https://developer.tibber.com/errors/prices-not-available"
+PRICE_INTERVAL_DURATION: Final = dt.timedelta(minutes=15)
+PRICE_PAGE_SPAN: Final = dt.timedelta(hours=48)
 
 SensorValue: TypeAlias = bool | int | float | str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PriceDetails:
+    """Prices per kWh, VAT included, for consumption or production in one interval."""
+
+    price: float | None = None
+    """What Tibber bills, including markup and fees."""
+    subsidized_price: float | None = None
+    """`price` after government subsidy, e.g. Norgespris or strømstøtte. None when no subsidy applies."""
+    third_party_price: float | None = None
+    """What other parties bill, usually the grid company. None when Tibber bills these as part of `price`."""
+    vat_percent: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PriceInterval:
+    """Prices for one 15-minute interval."""
+
+    start: dt.datetime
+    consumption: PriceDetails | None = None
+    production: PriceDetails | None = None
+
+    @property
+    def consumption_price(self) -> float | None:
+        """Return the consumption price, if available."""
+        return self.consumption.price if self.consumption is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class Prices:
+    """Price intervals for a home, sorted by start time."""
+
+    currency: str | None
+    intervals: list[PriceInterval]
+
+
+def _format_price_time(value: dt.datetime) -> str:
+    """Format an aware time for the Data API, which needs an offset."""
+    return value.astimezone(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _join_url(base: str, endpoint: str) -> str:
+    """Resolve an endpoint relative to the page that supplied it."""
+    try:
+        return urljoin(base, endpoint)
+    except ValueError as err:
+        raise FatalHttpExceptionError(HTTPStatus.OK, "Invalid Data API link", "INVALID_NEXT_LINK") from err
+
+
+def _parse_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+def _parse_price_details(data: object) -> PriceDetails | None:
+    if not isinstance(data, dict):
+        return None
+    return PriceDetails(
+        price=_parse_float(data.get("price")),
+        subsidized_price=_parse_float(data.get("subsidizedPrice")),
+        third_party_price=_parse_float(data.get("thirdPartyPrice")),
+        vat_percent=_parse_float(data.get("vatPercent")),
+    )
+
+
+def _parse_price_interval(item: object) -> PriceInterval | None:
+    if not isinstance(item, dict) or not isinstance(time := item.get("time"), str):
+        return None
+    try:
+        start = dt.datetime.fromisoformat(time)
+    except ValueError:
+        return None
+    if start.utcoffset() is None:
+        return None
+    return PriceInterval(
+        start=start,
+        consumption=_parse_price_details(item.get("consumption")),
+        production=_parse_price_details(item.get("production")),
+    )
+
+
+def _parse_price_page(page: dict[str, Any], home_id: str) -> list[PriceInterval]:
+    """Parse the price intervals in a page and report malformed items."""
+    items = page.get("items")
+    if not isinstance(items, list):
+        return []
+    intervals = [interval for item in items if (interval := _parse_price_interval(item)) is not None]
+    if skipped := len(items) - len(intervals):
+        _LOGGER.warning("Home %s: skipped %d malformed price items", home_id, skipped)
+    return intervals
+
+
+def _parse_retry_after(retry_after: str) -> float | None:
+    """Return the wait in seconds for a numeric or HTTP-date Retry-After header."""
+    try:
+        seconds = float(retry_after)
+    except ValueError:
+        pass
+    else:
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    try:
+        retry_time = parsedate_to_datetime(retry_after)
+    except (TypeError, ValueError):
+        return None
+    if retry_time.tzinfo is None:
+        retry_time = retry_time.replace(tzinfo=dt.UTC)
+    return max(0.0, (retry_time - dt.datetime.now(dt.UTC)).total_seconds())
+
+
+def _calculate_429_wait_time(retry_after: str | None, rate_limit_attempt: int) -> float:
+    """Use Retry-After when available, otherwise back off exponentially with jitter."""
+    if retry_after and (wait_seconds := _parse_retry_after(retry_after)) is not None:
+        return min(wait_seconds, 10 * 60) + random.uniform(0, 1)  # noqa: S311
+    return min(2.0**rate_limit_attempt, 10 * 60) + random.uniform(0, 30)  # noqa: S311
 
 
 class TibberDataAPI:
@@ -66,7 +191,6 @@ class TibberDataAPI:
         self._token_manager = token_manager
         self._user_agent = f"{user_agent} pyTibber/{__version__} "
         self._devices: dict[str, TibberDevice] = {}
-        self._rate_limit_attempt = 0
 
     def set_access_token(self, access_token: str) -> None:
         """Set the access token.
@@ -95,110 +219,78 @@ class TibberDataAPI:
         """Make a request to the Data API.
 
         :param method: HTTP method (GET, POST, etc.).
-        :param endpoint: API endpoint path.
+        :param endpoint: API endpoint path or absolute Data API URL.
         :param params: Query parameters.
-        :param retry: Number of retries on failure.
+        :param retry: Number of retries on connection errors and timeouts.
         """
-        url = f"{DATA_API_ENDPOINT}{endpoint}"
-        access_token = await self._token_manager.async_get_access_token()
+        url = _join_url(DATA_API_ENDPOINT, endpoint)
+        if urlsplit(url)[:2] != urlsplit(DATA_API_ENDPOINT)[:2]:
+            raise FatalHttpExceptionError(HTTPStatus.OK, "Data API link points to another origin", "INVALID_NEXT_LINK")
 
         headers = {
-            "Authorization": f"Bearer {access_token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
         if self._user_agent:
             headers[aiohttp.hdrs.USER_AGENT] = self._user_agent
 
-        response: aiohttp.ClientResponse | None = None
-        _LOGGER.debug("Request %s: %s with params %s", method, url, params)
-        try:
-            response = await self.websession.request(
-                method,
-                url,
-                headers=headers,
-                params=params,
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-            )
-            status = response.status
-            if status == HTTPStatus.OK:
-                self._rate_limit_attempt = 0
-                data = await extract_response_data(response)
-                response.close()
-                return data
-
-            if status == HTTPStatus.TOO_MANY_REQUESTS:
-                if self._rate_limit_attempt >= MAX_RATE_LIMIT_ATTEMPTS:
-                    _LOGGER.error("Rate limit exceeded: max attempts (%d) reached", MAX_RATE_LIMIT_ATTEMPTS)
-                    await self._handle_error_response(response)
-                retry_after = response.headers.get("Retry-After")
-                wait_time = self._calculate_429_wait_time(retry_after)
-                wait_time = min(wait_time, 10)
-
-                _LOGGER.warning(
-                    "Rate limited (429), waiting %.2f seconds before retry (attempt %d/%d)",
-                    wait_time,
-                    self._rate_limit_attempt + 1,
-                    MAX_RATE_LIMIT_ATTEMPTS,
-                )
-                await asyncio.sleep(wait_time)
-
-                self._rate_limit_attempt += 1
-                return await self._make_request(method, endpoint, params, retry)
-
-            await self._handle_error_response(response)
-
-        except (aiohttp.ClientError, TimeoutError):
-            if retry > 0:
-                _LOGGER.debug("Request failed, retrying... (%d attempts left)", retry, exc_info=True)
-                return await self._make_request(method, endpoint, params, retry - 1)
-            _LOGGER.debug("Error connecting to Tibber Data API", exc_info=True)
-            raise
-        finally:
-            if response is not None and not response.closed:
-                response.close()
-
-    def _calculate_429_wait_time(self, retry_after: str | None) -> float:
-        """Calculate wait time for 429 rate limiting.
-
-        :param retry_after: Retry-After header value (seconds or HTTP-date).
-        :return: Wait time in seconds.
-        """
-        if retry_after:
-            wait_seconds: int | float | None
+        rate_limit_attempt = 0
+        while True:
+            access_token = await self._token_manager.async_get_access_token()
+            headers["Authorization"] = f"Bearer {access_token}"
+            response: aiohttp.ClientResponse | None = None
+            _LOGGER.debug("Request %s: %s with params %s", method, url, params)
             try:
-                wait_seconds = int(float(retry_after))
-            except ValueError:
-                try:
-                    retry_time = dt.datetime.fromisoformat(retry_after)
-                    if retry_time.tzinfo is None:
-                        retry_time = retry_time.replace(tzinfo=dt.UTC)
-                    else:
-                        retry_time = retry_time.astimezone(dt.UTC)
-                    now = dt.datetime.now(dt.UTC)
-                    wait_seconds = max(0, (retry_time - now).total_seconds())
-                except ValueError:
-                    wait_seconds = None
+                response = await self.websession.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                )
+                if response.status == HTTPStatus.OK:
+                    return await extract_response_data(response)
+                if response.status != HTTPStatus.TOO_MANY_REQUESTS:
+                    await self._handle_error_response(response)
 
-            if wait_seconds is not None:
-                wait_seconds = min(wait_seconds, 10 * 60)
-                jitter = random.uniform(0, 1)  # noqa: S311
-                return wait_seconds + jitter
+                wait_time = _calculate_429_wait_time(response.headers.get("Retry-After"), rate_limit_attempt)
+                if rate_limit_attempt >= MAX_RATE_LIMIT_ATTEMPTS:
+                    _LOGGER.error("Rate limit exceeded: max attempts (%d) reached", MAX_RATE_LIMIT_ATTEMPTS)
+                    detail, extension_code = await self._read_error_response(response)
+                    raise RateLimitExceededError(response.status, detail, extension_code, wait_time)
+            except (aiohttp.ClientError, TimeoutError):
+                if retry <= 0:
+                    _LOGGER.debug("Error connecting to Tibber Data API", exc_info=True)
+                    raise
+                _LOGGER.debug("Request failed, retrying... (%d attempts left)", retry, exc_info=True)
+                retry -= 1
+                continue
+            finally:
+                if response is not None:
+                    response.close()
 
-        base = 1.0
-        max_wait = base * (2**self._rate_limit_attempt)
-        max_wait = min(max_wait, 10 * 60)
-        return random.uniform(0, 30) + max_wait  # noqa: S311
+            rate_limit_attempt += 1
+            wait_time = min(wait_time, 10)
+            _LOGGER.warning(
+                "Rate limited (429), waiting %.2f seconds before retry (attempt %d/%d)",
+                wait_time,
+                rate_limit_attempt,
+                MAX_RATE_LIMIT_ATTEMPTS,
+            )
+            await asyncio.sleep(wait_time)
 
     async def _handle_error_response(self, response: aiohttp.ClientResponse) -> NoReturn:
         """Handle non-OK HTTP responses from the Data API."""
         status = response.status
         if status == HTTPStatus.UNAUTHORIZED:
-            response.close()
             raise InvalidLoginError(status, "Invalid token")
 
         detail, extension_code = await self._read_error_response(response)
-        response.close()
+
+        if status == HTTPStatus.FORBIDDEN:
+            if extension_code == PRICES_NOT_AVAILABLE_ERROR_TYPE:
+                raise PricesNotAvailableError(status, detail, extension_code)
+            raise InsufficientScopeError(status, detail, extension_code)
 
         fatal_codes: dict[int, str] = {
             HTTPStatus.BAD_REQUEST.value: "BAD_REQUEST",
@@ -209,15 +301,6 @@ class TibberDataAPI:
                 status,
                 detail,
                 extension_code or fatal_codes[status],
-            )
-        if status == HTTPStatus.TOO_MANY_REQUESTS:
-            retry_after = response.headers.get("Retry-After")
-            wait_time = self._calculate_429_wait_time(retry_after)
-            raise RateLimitExceededError(
-                status,
-                detail or "Rate limited",
-                extension_code or "RATE_LIMITED",
-                wait_time,
             )
         if status == HTTPStatus.PRECONDITION_FAILED:
             raise RetryableHttpExceptionError(
@@ -238,7 +321,7 @@ class TibberDataAPI:
         extension_code = f"HTTP_{response.status}"
         detail: str | None = response.reason
 
-        if response.content_type == "application/json":
+        if response.content_type in {"application/json", "application/problem+json"}:
             try:
                 error_data = await response.json()
             except (aiohttp.ContentTypeError, ValueError):
@@ -264,6 +347,63 @@ class TibberDataAPI:
         """Get all homes for the user."""
         response = await self._make_request("GET", "/v1/homes")
         return response.get("homes", [])
+
+    async def get_prices(self, home_id: str, start: dt.datetime, end: dt.datetime) -> Prices:
+        """Get the 15-minute energy prices for a home from `start` up to `end`.
+
+        Requires the data-api-prices-read scope. Pages forward from `start` and follows `next` links
+        until `end` or the newest published prices. Published prices never change, so callers should
+        store them: tomorrow's prices are published from about 13:00 CET.
+
+        :param home_id: The ID of the home.
+        :param start: Timezone aware start, rounded down to 15 minutes by the API.
+        :param end: Timezone aware end (exclusive).
+        :raises PricesNotAvailableError: The account has no access to prices, the home has no prices,
+            or `start` is before the start of the home's price history.
+        :raises InsufficientScopeError: The access token lacks the data-api-prices-read scope.
+        :raises FatalHttpExceptionError: A pagination link being followed is malformed or points to another origin.
+        :raises ValueError: `start` or `end` is not timezone aware.
+
+        Items that aren't valid prices are skipped with a warning. When the page limit is reached before
+        `end` while the Data API still links on, that is logged as a warning too and the result can be
+        incomplete. A range without prices, such as one where `end` is not after `start`, gives no intervals.
+        """
+        if start.utcoffset() is None or end.utcoffset() is None:
+            raise ValueError("Price times must be timezone aware")
+        if end <= start:
+            return Prices(currency=None, intervals=[])
+        url = f"{DATA_API_ENDPOINT}/v1/homes/{home_id}/prices"
+        params: dict[str, Any] | None = {"since": _format_price_time(start)}
+        # Each page holds up to 48 hours. The margin covers price history gaps.
+        max_pages = math.ceil((end - start) / PRICE_PAGE_SPAN) + 5
+        currency: str | None = None
+        intervals: dict[dt.datetime, PriceInterval] = {}
+        cursor = start
+        for _ in range(max_pages):
+            page = await self._make_request("GET", url, params=params)
+            currency = page.get("currency") or currency
+            page_intervals = _parse_price_page(page, home_id)
+            intervals.update((interval.start, interval) for interval in page_intervals if start <= interval.start < end)
+            if page_intervals:
+                cursor = max(interval.start for interval in page_intervals) + PRICE_INTERVAL_DURATION
+            elif cursor >= dt.datetime.now(dt.UTC):
+                # An empty page at the present means newer prices aren't published yet.
+                break
+            # An empty page in the past is a gap in the price history, and `next` skips it.
+            next_link = page.get("next")
+            if cursor >= end or not next_link or not isinstance(next_link, str):
+                break
+            url = _join_url(url, next_link)
+            params = None
+        else:
+            _LOGGER.warning(
+                "Home %s: stopped after %d price pages before reaching %s, so the prices may be incomplete",
+                home_id,
+                max_pages,
+                end,
+            )
+
+        return Prices(currency=currency, intervals=sorted(intervals.values(), key=lambda interval: interval.start))
 
     async def get_devices_for_home(self, home_id: str) -> list[dict[str, Any]]:
         """Get all devices for a specific home."""
