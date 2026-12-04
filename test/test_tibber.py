@@ -324,10 +324,14 @@ async def test_rt_disconnect_cancels_home_tasks(monkeypatch: pytest.MonkeyPatch)
     tibber_connection._all_home_ids = ["a", "b", "c"]  # noqa: SLF001
 
     discovering: list[str] = []
+    stopped: list[str] = []
 
     async def discover_forever(home_id: str) -> list[LiveEventDevice]:
         discovering.append(home_id)
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(home_id)
         return []
 
     monkeypatch.setattr(tibber_connection.data_api, "get_live_event_devices", discover_forever)
@@ -335,35 +339,45 @@ async def test_rt_disconnect_cancels_home_tasks(monkeypatch: pytest.MonkeyPatch)
     tibber_connection.get_home("c")  # never subscribed
     for home in subscribed:
         await home.rt_subscribe(MagicMock())
-    tasks = [home._rt_task for home in subscribed]  # noqa: SLF001
     await asyncio.sleep(0)
     assert discovering == ["a", "b"]
 
     await tibber_connection.rt_disconnect()
 
-    assert all(task.cancelled() for task in tasks)
+    assert sorted(stopped) == ["a", "b"]
 
 
 @pytest.mark.asyncio
-async def test_close_connection_stops_live_tasks_first(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("unsubscribe_first", [False, True])
+async def test_close_connection_stops_live_tasks_first(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    unsubscribe_first: bool,
+) -> None:
     """close_connection ends the live tasks before it closes the websession, so they can't reconnect on it."""
     websession = MagicMock()
     tibber_connection = tibber.Tibber(access_token="existing-token", websession=websession, user_agent="test")
     tibber_connection._all_home_ids = ["a"]  # noqa: SLF001
 
+    stopped = asyncio.Event()
+
     async def discover_forever(_home_id: str) -> list[LiveEventDevice]:
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            stopped.set()
         return []
 
     monkeypatch.setattr(tibber_connection.data_api, "get_live_event_devices", discover_forever)
     home = tibber_connection.get_home("a")
     await home.rt_subscribe(MagicMock())
-    task = home._rt_task  # noqa: SLF001
     await asyncio.sleep(0)
+    if unsubscribe_first:
+        home.rt_unsubscribe()
     task_done_at_close: list[bool] = []
-    websession.close = AsyncMock(side_effect=lambda: task_done_at_close.append(task.done()))
+    websession.close = AsyncMock(side_effect=lambda: task_done_at_close.append(stopped.is_set()))
 
     await tibber_connection.close_connection()
 
     assert task_done_at_close == [True]
-    assert task.cancelled()

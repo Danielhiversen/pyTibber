@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Final
+
+from .exceptions import LiveStreamError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator
 
 MAX_LIVE_EVENT_DEVICES: Final = 5
 LIVE_EVENTS_READ_TIMEOUT: Final = 60
+LIVE_RECONNECT_MIN_DELAY: Final = 1
+LIVE_RETRY_AFTER_MAX: Final = 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +123,28 @@ def parse_live_measurement(data: object) -> LiveMeasurement | None:
         currency=currency if isinstance(currency, str) else None,
         signal_strength=_parse_int(data.get("signalStrength")),
         **{name: _parse_number(data.get(key)) for name, key in _NUMBER_FIELDS},
+    )
+
+
+def parse_stream_error(data: str) -> LiveStreamError:
+    """Build a LiveStreamError from `stream_error` event data, tolerating malformed data."""
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
+        return LiveStreamError("unknown", transient=True)
+    retry_after = payload.get("retryAfter")
+    if isinstance(retry_after, int | float) and not isinstance(retry_after, bool) and retry_after > 0:
+        retry_after = min(max(retry_after, LIVE_RECONNECT_MIN_DELAY), LIVE_RETRY_AFTER_MAX)
+    else:
+        retry_after = None
+    device_id = payload.get("deviceId")
+    return LiveStreamError(
+        payload["code"],
+        transient=payload.get("transient") is True,
+        retry_after=retry_after,
+        device_id=device_id if isinstance(device_id, str) else None,
     )
 
 
