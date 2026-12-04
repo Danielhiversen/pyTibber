@@ -480,8 +480,8 @@ async def test_currency_falls_back_to_country(home: tibber.TibberHome, country: 
 # Live data from the Data API.
 #
 # `rt_subscribe` runs the live loop in a background task, which waits between connections through
-# `tibber.home._sleep`. `_sleeps` replaces that helper with a mock that records the delays without
-# waiting and ends the loop by raising CancelledError. Patching `tibber.home.asyncio.sleep` instead
+# `tibber.live_stream._sleep`. `_sleeps` replaces that helper with a mock that records the delays without
+# waiting and ends the loop by raising CancelledError. Patching `asyncio.sleep` instead
 # would replace `asyncio.sleep` everywhere, these tests and pytest-asyncio included. `_sleeps` also
 # makes the backoff deterministic by having `random.uniform` return its upper bound.
 
@@ -545,7 +545,7 @@ def stream(tibber_connection: tibber.Tibber, monkeypatch: pytest.MonkeyPatch) ->
 def _sleeps(stop_at: int) -> Iterator[AsyncMock]:
     """Record the live loop's sleeps without waiting, and end the loop at sleep number `stop_at`."""
     sleep = AsyncMock(side_effect=[*[None] * (stop_at - 1), asyncio.CancelledError])
-    with patch("tibber.home._sleep", sleep), patch("tibber.home.random.uniform", lambda _low, high: high):
+    with patch("tibber.live_stream._sleep", sleep), patch("tibber.live_stream.random.uniform", lambda _low, high: high):
         yield sleep
 
 
@@ -560,7 +560,7 @@ async def _run_live_loop(
 ) -> asyncio.Task[None]:
     """Subscribe, wait until the live loop has ended, and return its task."""
     await home.rt_subscribe(callback or MagicMock(), on_error=on_error)
-    task = home._rt_task  # noqa: SLF001
+    task = home._live_stream.task  # noqa: SLF001
     await asyncio.wait([task], timeout=1)
     assert task.done()
     return task
@@ -587,22 +587,23 @@ async def test_rt_subscribe_delivers_enriched_measurement(home: tibber.TibberHom
     assert not home.rt_subscription_running
 
 
-@pytest.mark.usefixtures("discover", "stream")
-async def test_rt_subscribe_twice_raises(home: tibber.TibberHome) -> None:
-    """Subscribing while subscribed raises, and after rt_unsubscribe a new subscription starts at once."""
-    await home.rt_subscribe(MagicMock())
+@pytest.mark.usefixtures("discover")
+async def test_rt_subscribe_twice_raises(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+    """A home can subscribe again as soon as it unsubscribes from the current stream."""
+    stream.scripts = [[_measurement(), STAY_OPEN], [_measurement(), STAY_OPEN]]
+    delivered = asyncio.Event()
+    await home.rt_subscribe(lambda _: delivered.set())
+    await asyncio.wait_for(delivered.wait(), timeout=1)
 
     with pytest.raises(RuntimeError, match="rt_unsubscribe"):
         await home.rt_subscribe(MagicMock())
 
-    first = home._rt_task  # noqa: SLF001
     home.rt_unsubscribe()
-    await home.rt_subscribe(MagicMock())
-    second = home._rt_task  # noqa: SLF001
-    home.rt_unsubscribe()
-    await asyncio.wait([first, second], timeout=1)
-    assert first.cancelled()
-    assert second.cancelled()
+    delivered.clear()
+    await home.rt_subscribe(lambda _: delivered.set())
+    await asyncio.wait_for(delivered.wait(), timeout=1)
+    await home.rt_disconnect()
+    assert stream.closed == 2
 
 
 @pytest.mark.usefixtures("discover")
@@ -613,13 +614,11 @@ async def test_rt_unsubscribe_cancels_task(home: tibber.TibberHome, stream: _Scr
     await home.rt_subscribe(lambda _: delivered.set())
     await asyncio.wait_for(delivered.wait(), timeout=1)
     assert home.rt_subscription_running
-    task = home._rt_task  # noqa: SLF001
-
     home.rt_unsubscribe()
 
     assert not home.rt_subscription_running
-    await asyncio.wait([task], timeout=1)
-    assert task.cancelled()
+    await home.rt_disconnect()
+    assert stream.closed == 1
 
 
 async def test_rt_loop_caps_devices_at_five(
@@ -702,7 +701,7 @@ async def test_rt_loop_reconnects_without_measurements(
     def on_error(error: Exception) -> None:
         errors.append((error, home.rt_subscription_running, stream.closed))
 
-    with patch("tibber.home.LIVE_NO_MEASUREMENT_TIMEOUT", 0.01), _sleeps(stop_at=2) as sleep:
+    with patch("tibber.live_stream.LIVE_NO_MEASUREMENT_TIMEOUT", 0.01), _sleeps(stop_at=2) as sleep:
         task = await _run_live_loop(home, callback, on_error)
 
     assert task.cancelled()
@@ -774,11 +773,6 @@ async def test_rt_loop_stream_error_backs_off(
         (LiveStreamError("device_not_streamable", transient=False, retry_after=42), 42),
         (LiveStreamError("invalid_request", transient=False, retry_after=30), 30),
         (LiveStreamError("invalid_request", transient=False), 900),
-        (LiveStreamError("upstream_unavailable", transient=True, retry_after=0.001), 1),
-        (LiveStreamError("upstream_unavailable", transient=True, retry_after=1e9), 3600),
-        (LiveStreamError("upstream_unavailable", transient=True, retry_after=float("inf")), 3600),
-        (LiveStreamError("upstream_unavailable", transient=True, retry_after=float("nan")), 1 + 1),
-        (LiveStreamError("upstream_unavailable", transient=True, retry_after=-5), 1 + 1),
     ],
     ids=[
         "evicted_asks_longer",
@@ -787,11 +781,6 @@ async def test_rt_loop_stream_error_backs_off(
         "device_not_streamable",
         "permanent_with_retry_after",
         "permanent_without_retry_after",
-        "retry_after_too_short",
-        "retry_after_too_long",
-        "retry_after_infinite",
-        "retry_after_nan",
-        "retry_after_negative",
     ],
 )
 async def test_rt_loop_stream_error_delay(
@@ -800,7 +789,7 @@ async def test_rt_loop_stream_error_delay(
     error: LiveStreamError,
     delay: float,
 ) -> None:
-    """The server's retry_after is kept between 1 s and 1 hour, and an eviction never waits less than 5 minutes."""
+    """An eviction waits at least five minutes and other permanent errors honor a server delay."""
     stream.scripts = [[error]]
 
     with _sleeps(stop_at=1) as sleep:
@@ -809,89 +798,66 @@ async def test_rt_loop_stream_error_delay(
     assert _delays(sleep) == [delay]
 
 
-async def test_rt_loop_leaves_out_device_that_cannot_stream(
+@pytest.mark.parametrize("device_id", [DEVICE.id, None])
+async def test_rt_loop_rediscovers_after_unstreamable_device(
+    home: tibber.TibberHome,
+    discover: AsyncMock,
+    stream: _ScriptedStream,
+    device_id: str | None,
+) -> None:
+    """An unstreamable device triggers one slow retry and can stream after the next discovery."""
+    error = LiveStreamError("device_not_streamable", transient=False, device_id=device_id)
+    stream.scripts = [[error], [_measurement()]]
+    callback = MagicMock()
+    errors: list[Exception] = []
+
+    with _sleeps(stop_at=2) as sleep:
+        await _run_live_loop(home, callback, errors.append)
+
+    assert errors == [error]
+    assert _delays(sleep) == [900, 1 + 1]
+    assert stream.device_ids == [[DEVICE.id], [DEVICE.id]]
+    assert discover.await_count == 2
+    callback.assert_called_once()
+
+
+async def test_rt_loop_uses_current_discovery_when_devices_disappear(
     home: tibber.TibberHome,
     discover: AsyncMock,
     stream: _ScriptedStream,
 ) -> None:
-    """A device the server can't stream is left out, so that the other devices stream and a further one joins."""
-    devices = [LiveEventDevice(id=f"pulse-{n}", type="tibber pulse") for n in range(6)]
-    discover.return_value = devices
-    error = LiveStreamError("device_not_streamable", transient=False, device_id="pulse-0")
-    stream.scripts = [[error], []]
+    """An empty discovery clears the device list and waits before discovering again."""
+    discover.side_effect = [[DEVICE], []]
+    stream.scripts = [[_measurement()]]
     errors: list[Exception] = []
 
     with _sleeps(stop_at=2) as sleep:
         await _run_live_loop(home, on_error=errors.append)
 
-    assert stream.device_ids == [
-        ["pulse-0", "pulse-1", "pulse-2", "pulse-3", "pulse-4"],
-        [f"pulse-{n}" for n in range(1, 6)],
-    ]
-    assert _delays(sleep) == [1 + 1, 1 + 2]
-    assert errors == [error]
-
-
-async def test_rt_loop_tries_device_that_cannot_stream_again_later(
-    home: tibber.TibberHome,
-    stream: _ScriptedStream,
-    discover: AsyncMock,
-) -> None:
-    """With no device left to stream, the loop reports it and waits 15 minutes, then tries the device again."""
-    error = LiveStreamError("device_not_streamable", transient=False, device_id=DEVICE.id)
-    stream.scripts = [[error], [_measurement()]]
-    callback = MagicMock()
-    errors: list[Exception] = []
-    # The clock is read by the first discovery (0 s), when the device can't stream (1 s), by the second discovery,
-    # which still leaves it out (2 s), and by the third discovery, which tries it again (1000 s).
-    clock = MagicMock(monotonic=MagicMock(side_effect=[0, 1, 2, 1000]))
-
-    with patch("tibber.home.time", clock), _sleeps(stop_at=3) as sleep:
-        await _run_live_loop(home, callback, errors.append)
-
-    assert errors[0] is error
-    assert isinstance(errors[1], RealTimeConsumptionDisabledError)
-    assert len(errors) == 2
-    assert _delays(sleep) == [1 + 1, 900, 1 + 1]
-    assert stream.device_ids == [[DEVICE.id], [DEVICE.id]]
-    assert discover.await_count == 3
-    callback.assert_called_once()
-
-
-async def test_rt_loop_keeps_last_devices_when_discovery_comes_back_empty(
-    home: tibber.TibberHome,
-    discover: AsyncMock,
-    stream: _ScriptedStream,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """An empty discovery after a non-empty one is a hiccup of the API: the loop streams the last known devices."""
-    discover.side_effect = [[DEVICE], []]
-    stream.scripts = [[_measurement()], [_measurement()]]
-    callback = MagicMock()
-    errors: list[Exception] = []
-
-    with caplog.at_level(logging.WARNING), _sleeps(stop_at=2) as sleep:
-        await _run_live_loop(home, callback, errors.append)
-
-    assert errors == []
-    assert stream.device_ids == [[DEVICE.id], [DEVICE.id]]
-    assert callback.call_count == 2
-    assert _delays(sleep) == [1 + 1, 1 + 1]
-    assert "using the last known ones" in caplog.text
+    assert [type(error) for error in errors] == [RealTimeConsumptionDisabledError]
+    assert home.live_event_devices == []
+    assert stream.device_ids == [[DEVICE.id]]
+    assert _delays(sleep) == [1 + 1, 900]
 
 
 @pytest.mark.usefixtures("discover")
-async def test_rt_loop_rate_limited_uses_retry_after(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
-    """A rate limited connect waits as long as the rate limit asks."""
-    error = RateLimitExceededError(429, "Rate limited", "RATE_LIMITED", 12.5)
-    stream.scripts = [[error]]
+@pytest.mark.parametrize(("retry_after", "delays"), [(12.5, [12.5, 12.5]), (0.5, [2, 3]), (0, [2, 3])])
+async def test_rt_loop_rate_limited_uses_retry_after(
+    home: tibber.TibberHome,
+    stream: _ScriptedStream,
+    retry_after: float,
+    delays: list[float],
+) -> None:
+    """A rate-limited stream honors the server delay and waits at least the reconnect backoff."""
+    error = RateLimitExceededError(429, "Rate limited", "RATE_LIMITED", retry_after)
+    stream.scripts = [[error], [error]]
     errors: list[Exception] = []
 
-    with _sleeps(stop_at=1) as sleep:
+    with _sleeps(stop_at=2) as sleep:
         await _run_live_loop(home, on_error=errors.append)
 
-    assert _delays(sleep) == [12.5]
-    assert errors == [error]
+    assert _delays(sleep) == delays
+    assert errors == [error, error]
 
 
 async def test_rt_loop_no_devices_reports_and_retries(
@@ -997,10 +963,8 @@ async def test_rt_loop_403_stops(home: tibber.TibberHome, stream: _ScriptedStrea
 
     # The stopped loop doesn't count as subscribed, so a new one can start.
     await home.rt_subscribe(MagicMock())
-    restarted = home._rt_task  # noqa: SLF001
-    home.rt_unsubscribe()
-    await asyncio.wait([restarted], timeout=1)
-    assert restarted.cancelled()
+    await home.rt_disconnect()
+    assert not home.rt_subscription_running
 
 
 @pytest.mark.usefixtures("discover")
@@ -1129,7 +1093,7 @@ async def test_rt_loop_refetches_token_each_connect(
     connection = tibber.Tibber(websession=mock_websession, user_agent="test", refresh_access_token=refresh)
     monkeypatch.setattr(connection.data_api, "get_live_event_devices", AsyncMock(return_value=[DEVICE]))
     event = b'event: measurement\ndata: {"deviceId": "pulse-1", "power": 100}\n\n'
-    mock_websession.request = AsyncMock(side_effect=lambda *_args, **_kwargs: _sse_response(event))
+    mock_websession.get.return_value.__aenter__.side_effect = lambda: _sse_response(event)
     home = tibber.TibberHome(HOME_ID, connection)
     callback = MagicMock()
 
@@ -1137,7 +1101,7 @@ async def test_rt_loop_refetches_token_each_connect(
         await _run_live_loop(home, callback)
 
     assert refresh.await_count == 2
-    authorizations = [awaited.kwargs["headers"]["Authorization"] for awaited in mock_websession.request.await_args_list]
+    authorizations = [call.kwargs["headers"]["Authorization"] for call in mock_websession.get.call_args_list]
     assert authorizations == ["Bearer token-1", "Bearer token-2"]
     assert callback.call_count == 2
 

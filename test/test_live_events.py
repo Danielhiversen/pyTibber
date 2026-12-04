@@ -1,11 +1,12 @@
 """Tests for the Data API live events payload and SSE parsing."""
 
 import datetime as dt
+import json
 from collections.abc import AsyncIterator, Iterable
 
 import pytest
 
-from tibber.live_events import LiveMeasurement, SseEvent, iter_sse_events, parse_live_measurement
+from tibber.live_events import LiveMeasurement, SseEvent, iter_sse_events, parse_live_measurement, parse_stream_error
 
 
 async def _lines(items: Iterable[bytes]) -> AsyncIterator[bytes]:
@@ -125,6 +126,27 @@ def test_parse_bad_or_naive_timestamp(timestamp: str) -> None:
     measurement = parse_live_measurement({"deviceId": "d", "timestamp": timestamp})
     assert measurement is not None
     assert measurement.timestamp is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        (True, None),
+        ("5", None),
+        (0, None),
+        (-2, None),
+        (float("nan"), None),
+        (0.5, 1),
+        (7, 7),
+        (10**400, 3600),
+        (float("inf"), 3600),
+    ],
+)
+def test_stream_error_retry_after(value: object, expected: float | None) -> None:
+    """Validate and bound the server's retry delay while parsing the error."""
+    error = parse_stream_error(json.dumps({"code": "busy", "retryAfter": value}))
+    assert error.retry_after == expected
 
 
 async def test_sse_measurement_and_ping() -> None:

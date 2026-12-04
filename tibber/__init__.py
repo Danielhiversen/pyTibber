@@ -242,10 +242,7 @@ class Tibber:
 
     async def rt_disconnect(self) -> None:
         """Stop the live data of every home and wait until their tasks have ended."""
-        tasks = [task for home in self._homes.values() if (task := home._rt_task) is not None]  # noqa: SLF001
-        for home in self._homes.values():
-            home.rt_unsubscribe()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(home.rt_disconnect() for home in self._homes.values()))
 
     async def set_access_token(self, access_token: str) -> None:
         """Set access token for subsequent requests.

@@ -121,6 +121,17 @@ asyncio.run(run())
 Without a `refresh_access_token` callback, the static access token expires after about an hour, and live data
 then stops reconnecting successfully.
 
+Each connection discovers the home's live devices and subscribes to the first five. The subscription
+reconnects if the stream ends or goes two minutes without a measurement. The optional `on_error`
+callback receives discovery and stream errors.
+
+- A 403 stops the subscription. A first 401 retries immediately so the library can fetch a fresh token.
+  Repeated 401s and other permanent client errors retry after 15 minutes.
+- Empty discovery and permanent stream errors such as `device_not_streamable` retry after 15 minutes
+  by default. If another client takes over the stream (`evicted`), the library waits at least five minutes.
+- Transient failures use exponential backoff with jitter. A rate-limited request waits at least as long
+  as the reconnect backoff. The library honors positive stream `retryAfter` values within 1 second to 1 hour.
+
 The library is used as part of Home Assistant.
 
 

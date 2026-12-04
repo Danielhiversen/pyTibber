@@ -21,7 +21,6 @@ from .exceptions import (
     FatalHttpExceptionError,
     InsufficientScopeError,
     InvalidLoginError,
-    LiveStreamError,
     PricesNotAvailableError,
     RateLimitExceededError,
     RetryableHttpExceptionError,
@@ -33,6 +32,7 @@ from .live_events import (
     LiveMeasurement,
     iter_sse_events,
     parse_live_measurement,
+    parse_stream_error,
 )
 from .response_handler import extract_response_data
 
@@ -167,26 +167,6 @@ def _calculate_429_wait_time(retry_after: str | None, rate_limit_attempt: int) -
     return min(2.0**rate_limit_attempt, 10 * 60) + random.uniform(0, 30)  # noqa: S311
 
 
-def _parse_stream_error(data: str) -> LiveStreamError:
-    """Build a LiveStreamError from `stream_error` event data, tolerating malformed data."""
-    try:
-        payload = json.loads(data)
-    except ValueError:
-        payload = None
-    if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
-        return LiveStreamError("unknown", transient=True)
-    retry_after = payload.get("retryAfter")
-    if isinstance(retry_after, bool) or not isinstance(retry_after, int | float):
-        retry_after = None
-    device_id = payload.get("deviceId")
-    return LiveStreamError(
-        payload["code"],
-        transient=payload.get("transient") is True,
-        retry_after=None if retry_after is None else float(retry_after),
-        device_id=device_id if isinstance(device_id, str) else None,
-    )
-
-
 class TibberDataAPI:
     """Client for Tibber Data API REST endpoints."""
 
@@ -240,6 +220,14 @@ class TibberDataAPI:
         if self._owns_session and not self.websession.closed:
             await self.websession.close()
 
+    async def _auth_headers(self, accept: str = "application/json") -> dict[str, str]:
+        """Build request headers with the current access token."""
+        access_token = await self._token_manager.async_get_access_token()
+        headers = {"Authorization": f"Bearer {access_token}", "Accept": accept}
+        if self._user_agent:
+            headers[aiohttp.hdrs.USER_AGENT] = self._user_agent
+        return headers
+
     async def _make_request(
         self,
         method: str,
@@ -258,17 +246,10 @@ class TibberDataAPI:
         if urlsplit(url)[:2] != urlsplit(DATA_API_ENDPOINT)[:2]:
             raise FatalHttpExceptionError(HTTPStatus.OK, "Data API link points to another origin", "INVALID_NEXT_LINK")
 
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-        }
-        if self._user_agent:
-            headers[aiohttp.hdrs.USER_AGENT] = self._user_agent
-
         rate_limit_attempt = 0
         while True:
-            access_token = await self._token_manager.async_get_access_token()
-            headers["Authorization"] = f"Bearer {access_token}"
+            headers = await self._auth_headers()
+            headers["Content-Type"] = "application/json"
             response: aiohttp.ClientResponse | None = None
             _LOGGER.debug("Request %s: %s with params %s", method, url, params)
             try:
@@ -318,6 +299,9 @@ class TibberDataAPI:
 
         detail, extension_code = await self._read_error_response(response)
 
+        if status == HTTPStatus.TOO_MANY_REQUESTS:
+            wait_time = _calculate_429_wait_time(response.headers.get("Retry-After"), 0)
+            raise RateLimitExceededError(status, detail, extension_code, wait_time)
         if status == HTTPStatus.FORBIDDEN:
             if extension_code == PRICES_NOT_AVAILABLE_ERROR_TYPE:
                 raise PricesNotAvailableError(status, detail, extension_code)
@@ -470,25 +454,18 @@ class TibberDataAPI:
         :raises LiveStreamError: The server sent a `stream_error` event.
         :raises HttpExceptionError: The server answered with a non-200 status.
         """
-        access_token = await self._token_manager.async_get_access_token()
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "text/event-stream",
-            aiohttp.hdrs.USER_AGENT: self._user_agent,
-        }
-        response = await self.websession.request(
-            "GET",
+        headers = await self._auth_headers("text/event-stream")
+        async with self.websession.get(
             f"{DATA_API_ENDPOINT}/v1/homes/{home_id}/live-events",
             headers=headers,
             params=[("deviceId", device_id) for device_id in device_ids],
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=self.timeout, sock_read=LIVE_EVENTS_READ_TIMEOUT),
-        )
-        try:
+        ) as response:
             if response.status != HTTPStatus.OK:
                 await self._handle_error_response(response)
             async for event in iter_sse_events(response.content):
                 if event.event == "stream_error":
-                    raise _parse_stream_error(event.data)
+                    raise parse_stream_error(event.data)
                 if event.event != "measurement":
                     continue
                 try:
@@ -501,8 +478,6 @@ class TibberDataAPI:
                     _LOGGER.debug("Skipping unparsable live measurement")
                     continue
                 yield measurement
-        finally:
-            response.release()
 
     async def get_device(self, home_id: str, device_id: str) -> TibberDevice | None:
         """Get detailed information about a specific device."""
@@ -547,11 +522,7 @@ class TibberDataAPI:
 
     async def get_userinfo(self) -> dict[str, Any]:
         """Return OpenID Connect user info for the current access token."""
-        access_token = await self._token_manager.async_get_access_token()
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "application/json",
-        }
+        headers = await self._auth_headers()
 
         try:
             async with self.websession.get(

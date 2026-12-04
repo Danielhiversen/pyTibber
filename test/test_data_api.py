@@ -483,9 +483,11 @@ def test_infinite_retry_after_falls_back_to_backoff() -> None:
     assert 1.0 <= _calculate_429_wait_time("inf", 0) <= 31.0
 
 
-def _set_request(data_api: TibberDataAPI, request: AsyncMock) -> AsyncMock:
-    data_api.websession.request = request  # type: ignore[method-assign]
-    return request
+def _set_stream_response(data_api: TibberDataAPI, response: MagicMock) -> MagicMock:
+    response.__aenter__.return_value = response
+    get = MagicMock(return_value=response)
+    data_api.websession.get = get  # type: ignore[method-assign]
+    return get
 
 
 def _fake_stream_response(frames: list[bytes], status: int = 200) -> MagicMock:
@@ -494,7 +496,7 @@ def _fake_stream_response(frames: list[bytes], status: int = 200) -> MagicMock:
             for line in frame.splitlines(keepends=True):
                 yield line
 
-    return MagicMock(status=status, content=_content(), release=MagicMock())
+    return MagicMock(status=status, content=_content())
 
 
 async def _collect(data_api: TibberDataAPI, device_ids: list[str] | None = None) -> list[LiveMeasurement]:
@@ -545,27 +547,27 @@ async def test_get_live_event_devices_skips_malformed(
 async def test_stream_live_events_request_shape(data_api: TibberDataAPI) -> None:
     """The stream request carries auth, SSE accept header, device ids and is released."""
     response = _fake_stream_response([b"event: ping\ndata:\n\n"])
-    request = _set_request(data_api, AsyncMock(return_value=response))
+    request = _set_stream_response(data_api, response)
 
     await _collect(data_api, ["a", "b"])
 
-    args, kwargs = request.await_args
-    assert args == ("GET", f"{DATA_API_ENDPOINT}/v1/homes/h1/live-events")
+    args, kwargs = request.call_args
+    assert args == (f"{DATA_API_ENDPOINT}/v1/homes/h1/live-events",)
     assert kwargs["params"] == [("deviceId", "a"), ("deviceId", "b")]
     assert kwargs["headers"]["Authorization"] == "Bearer test-token"
     assert kwargs["headers"]["Accept"] == "text/event-stream"
     assert kwargs["headers"]["User-Agent"] == data_api._user_agent  # noqa: SLF001
-    response.release.assert_called_once()
+    response.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_stream_live_events_sets_read_timeout(data_api: TibberDataAPI) -> None:
     """The stream has no total timeout but a socket read timeout."""
-    request = _set_request(data_api, AsyncMock(return_value=_fake_stream_response([])))
+    request = _set_stream_response(data_api, _fake_stream_response([]))
 
     await _collect(data_api)
 
-    timeout = request.await_args.kwargs["timeout"]
+    timeout = request.call_args.kwargs["timeout"]
     assert timeout.total is None
     assert timeout.sock_read == LIVE_EVENTS_READ_TIMEOUT
     assert timeout.sock_connect == 10
@@ -580,7 +582,7 @@ async def test_stream_live_events_yields_measurements_skips_ping_and_junk(data_a
         b"event: measurement\ndata: not json\n\n",
         b'event: measurement\ndata: {"power":1}\n\n',
     ]
-    _set_request(data_api, AsyncMock(return_value=_fake_stream_response(frames)))
+    _set_stream_response(data_api, _fake_stream_response(frames))
 
     assert await _collect(data_api) == [LiveMeasurement(device_id="a", power=100.0)]
 
@@ -591,7 +593,7 @@ async def test_stream_live_events_stream_error(data_api: TibberDataAPI) -> None:
     payload = json.dumps({"code": "upstream_unavailable", "transient": True, "retryAfter": 7})
     frames = [_MEASUREMENT, f"event: stream_error\ndata: {payload}\n\n".encode()]
     response = _fake_stream_response(frames)
-    _set_request(data_api, AsyncMock(return_value=response))
+    _set_stream_response(data_api, response)
 
     with pytest.raises(LiveStreamError) as exc_info:
         await _collect(data_api)
@@ -599,18 +601,13 @@ async def test_stream_live_events_stream_error(data_api: TibberDataAPI) -> None:
     assert exc_info.value.code == "upstream_unavailable"
     assert exc_info.value.transient is True
     assert exc_info.value.retry_after == 7
-    response.release.assert_called_once()
+    response.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_stream_live_events_malformed_stream_error(data_api: TibberDataAPI) -> None:
     """Malformed stream_error data becomes a transient unknown error."""
-    _set_request(
-        data_api,
-        AsyncMock(
-            return_value=_fake_stream_response([b"event: stream_error\ndata: nope\n\n"]),
-        ),
-    )
+    _set_stream_response(data_api, _fake_stream_response([b"event: stream_error\ndata: nope\n\n"]))
 
     with pytest.raises(LiveStreamError) as exc_info:
         await _collect(data_api)
@@ -622,18 +619,25 @@ async def test_stream_live_events_malformed_stream_error(data_api: TibberDataAPI
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "error"),
-    [(401, InvalidLoginError), (403, InsufficientScopeError), (503, RetryableHttpExceptionError)],
+    [
+        (401, InvalidLoginError),
+        (403, InsufficientScopeError),
+        (429, RateLimitExceededError),
+        (503, RetryableHttpExceptionError),
+    ],
 )
 async def test_stream_live_events_http_errors(data_api: TibberDataAPI, status: int, error: type[Exception]) -> None:
     """Non-200 responses raise through _handle_error_response and are released."""
     response = _fake_stream_response([], status=status)
-    response.headers = {}
+    response.headers = {"Retry-After": "45"}
     response.closed = True
     response.text = AsyncMock(return_value="")
     response.json = AsyncMock(return_value={})
-    _set_request(data_api, AsyncMock(return_value=response))
+    _set_stream_response(data_api, response)
 
-    with pytest.raises(error):
+    with pytest.raises(error) as exc_info:
         await _collect(data_api)
 
-    response.release.assert_called_once()
+    if isinstance(exc_info.value, RateLimitExceededError):
+        assert 45 <= exc_info.value.retry_after <= 46
+    response.__aexit__.assert_awaited_once()

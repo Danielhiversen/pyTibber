@@ -2,40 +2,25 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import datetime as dt
 import logging
-import random
-import time
 from collections import deque
-from contextlib import aclosing
 from dataclasses import replace
-from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
-
-import aiohttp
 
 from .const import CURRENCY_BY_COUNTRY, RESOLUTION_DAILY, RESOLUTION_HOURLY, RESOLUTION_MONTHLY, RESOLUTION_WEEKLY
 from .data_api import PRICE_INTERVAL_DURATION
-from .exceptions import (
-    FatalHttpExceptionError,
-    HttpExceptionError,
-    InvalidLoginError,
-    LiveStreamError,
-    PricesNotAvailableError,
-    RateLimitExceededError,
-    RealTimeConsumptionDisabledError,
-)
+from .exceptions import PricesNotAvailableError
 from .gql_queries import (
     HISTORIC_DATA,
     HISTORIC_DATA_DATE,
     UPDATE_INFO,
 )
-from .live_events import MAX_LIVE_EVENT_DEVICES
+from .live_stream import LiveStream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import Callable
 
     from . import Tibber
     from .data_api import PriceInterval
@@ -58,78 +43,7 @@ def _price_period_start(local_start: dt.datetime, resolution: str) -> dt.datetim
     return day if resolution == RESOLUTION_DAILY else day.replace(day=1)
 
 
-LIVE_RECONNECT_MIN_DELAY: Final = 1
-LIVE_RECONNECT_MAX_DELAY: Final = 60
-EVICTED_RETRY_DELAY: Final = 300
-# The longest wait a `retry_after` of the server can cause.
-LIVE_RETRY_AFTER_MAX: Final = 3600
-# The wait after errors that retrying quickly can't fix, but that may pass: no live devices, repeated 401s,
-# a 4xx other than 403, an error the server marks as permanent, and a device that can't stream.
-NO_LIVE_DEVICES_RETRY_DELAY: Final = 900
-# The server pings an idle stream, so a Pulse that has gone offline leaves the socket open without data.
-LIVE_NO_MEASUREMENT_TIMEOUT: Final = 120
 LIVE_POWER_WINDOW: Final = dt.timedelta(minutes=5)
-
-# Errors the live stream is expected to raise. Anything else is logged with its traceback.
-_EXPECTED_LIVE_ERRORS: Final = (
-    aiohttp.ClientError,
-    TimeoutError,
-    HttpExceptionError,
-    LiveStreamError,
-    RealTimeConsumptionDisabledError,
-)
-
-
-def _reconnect_delay(attempt: int) -> float:
-    """Return a random backoff for reconnect `attempt`: 1 s plus up to 2**attempt s, at most 1 + 60 s."""
-    return LIVE_RECONNECT_MIN_DELAY + random.uniform(0, min(2**attempt, LIVE_RECONNECT_MAX_DELAY))  # noqa: S311
-
-
-def _server_retry_after(error: LiveStreamError) -> float | None:
-    """Return the wait the server asked for, kept within `LIVE_RECONNECT_MIN_DELAY` and `LIVE_RETRY_AFTER_MAX`.
-
-    A missing, zero, negative or NaN `retry_after` means the server didn't ask for a wait.
-    """
-    retry_after = error.retry_after
-    if retry_after is None or not retry_after > 0:
-        return None
-    return min(max(retry_after, LIVE_RECONNECT_MIN_DELAY), LIVE_RETRY_AFTER_MAX)
-
-
-def _live_retry_delay(error: Exception | None, attempt: int, consecutive_401: int) -> float | None:  # noqa: PLR0911
-    """Return the seconds to wait before connecting again after a stream ended with `error`, or None to stop."""
-    if isinstance(error, InvalidLoginError):
-        # Connecting again fetches a fresh token, so the first 401 in a row is retried at once. A token
-        # refresh that failed for a moment can cause more, so further 401s in a row wait instead of stopping.
-        return 0 if consecutive_401 == 1 else NO_LIVE_DEVICES_RETRY_DELAY
-    if isinstance(error, HttpExceptionError) and error.status == HTTPStatus.FORBIDDEN:
-        # The token lacks the data-api-meters-read scope, and no number of retries adds it.
-        return None
-    if isinstance(error, RateLimitExceededError):
-        return error.retry_after
-    if isinstance(error, FatalHttpExceptionError):
-        # Any other 4xx, such as a 404 from a gateway during a rollout, can pass. Look again slowly.
-        return NO_LIVE_DEVICES_RETRY_DELAY
-    if isinstance(error, LiveStreamError):
-        retry_after = _server_retry_after(error)
-        if error.code == "evicted":
-            # Another client took over the home's only live connection, so don't fight over it.
-            return max(retry_after or 0, EVICTED_RETRY_DELAY)
-        if retry_after is not None:
-            return retry_after
-        if error.transient or error.code == "device_not_streamable":
-            # The next connection leaves out a device that can't stream, see `_rt_device_ids`.
-            return _reconnect_delay(attempt)
-        # An error that isn't transient and that we don't know. It may still pass, so look again slowly.
-        return NO_LIVE_DEVICES_RETRY_DELAY
-    if isinstance(error, RealTimeConsumptionDisabledError):
-        return NO_LIVE_DEVICES_RETRY_DELAY
-    return _reconnect_delay(attempt)
-
-
-async def _sleep(delay: float) -> None:
-    """Wait between live stream connections. A function of its own, so that tests can replace it."""
-    await asyncio.sleep(delay)
 
 
 def _mean_price(prices: list[float]) -> float:
@@ -183,14 +97,9 @@ class TibberHome:
 
         self._hourly_consumption_data = HourlyData()
         self._hourly_production_data = HourlyData(production=True)
-        self._rt_task: asyncio.Task[None] | None = None
-        self._rt_streaming = False
+        self._live_stream: LiveStream | None = None
         # The (timestamp, kW) power readings of the last five minutes, per live device.
-        self._rt_power: dict[str, deque[tuple[dt.datetime, float]]] = {}
-        # The devices the server said can't stream, with the `time.monotonic()` until which they are left out.
-        self._rt_unstreamable: dict[str, float] = {}
-        # The ids of the last non-empty device discovery, which a later empty one doesn't replace.
-        self._rt_known_device_ids: list[str] = []
+        self._power_readings: dict[str, deque[tuple[dt.datetime, float]]] = {}
 
     def _merge_hourly_data(
         self,
@@ -490,162 +399,39 @@ class TibberHome:
     ) -> None:
         """Stream live measurements from the home's Pulse or Watty in a background task.
 
-        Returns at once. The task discovers the live devices, streams the first five, and connects
-        again whenever the stream ends or fails, until `rt_unsubscribe` or an error that retrying
-        can't fix.
+        See the README's realtime data example for reconnection behavior.
 
-        :param callback: Called with every measurement. Exceptions it raises are logged.
-        :param on_error: Called with every error instead of logging it, though unexpected errors are
-            logged with their traceback as well. The task stops after a 403, such as an
-            `InsufficientScopeError`, and carries on after anything else. A first `InvalidLoginError`
-            is retried at once, and further ones in a row every 15 minutes, as is any other 4xx. A home
-            without live devices is reported as a `RealTimeConsumptionDisabledError` every 15 minutes,
-            and a stream without a measurement for 2 minutes as a `TimeoutError`. The wait that the
-            server asks for in a stream error is kept between 1 s and 1 hour. A measurement that can't
-            be enriched is passed to `callback` as received. Once the task has stopped, `rt_subscribe`
-            can start a new one.
+        :param callback: Called with each measurement, enriched when possible.
+        :param on_error: Called on stream failures. Unexpected errors are also logged.
         """
-        if self._rt_task is not None and not self._rt_task.done():
-            raise RuntimeError("Already subscribed to real time data, call rt_unsubscribe first")
+        while (previous := self._live_stream) is not None and not previous.task.done():
+            if not previous.task.cancelling():
+                raise RuntimeError("Already subscribed to real time data, call rt_unsubscribe first")
+            await previous.stop()
         _LOGGER.debug("Subscribe, %s", self._home_id)
-        self._rt_task = asyncio.create_task(self._rt_run(callback, on_error))
+        self._live_stream = LiveStream(
+            self,
+            self._tibber_control.data_api,
+            self._enrich_measurement,
+            callback,
+            on_error,
+        )
 
     def rt_unsubscribe(self) -> None:
         """Stop streaming live measurements. The task is cancelled and ends in the background."""
         _LOGGER.debug("Unsubscribe, %s", self._home_id)
-        if self._rt_task is not None:
-            self._rt_task.cancel()
-            self._rt_task = None
-        self._rt_streaming = False
+        if self._live_stream is not None:
+            self._live_stream.cancel()
+
+    async def rt_disconnect(self) -> None:
+        """Stop streaming live measurements and wait for the connection to close."""
+        if self._live_stream is not None:
+            await self._live_stream.stop()
 
     @property
     def rt_subscription_running(self) -> bool:
         """Return True while a live stream is open and has delivered a measurement."""
-        return self._rt_streaming
-
-    async def _rt_run(
-        self,
-        callback: Callable[[LiveMeasurement], None],
-        on_error: Callable[[Exception], None] | None,
-    ) -> None:
-        """Stream live measurements and connect again until cancelled or an error retrying can't fix."""
-        # The number of connections since the last measurement, which sets the backoff.
-        attempt = 0
-        consecutive_401 = 0
-        self._rt_unstreamable.clear()
-        self._rt_known_device_ids = []
-        while True:
-            error: Exception | None = None
-            try:
-                device_ids = await self._rt_device_ids()
-                stream = self._tibber_control.data_api.stream_live_events(self._home_id, device_ids)
-                # aclosing releases the response at once when the loop body raises.
-                async with aclosing(stream):
-                    while (measurement := await self._next_live_measurement(stream)) is not None:
-                        attempt = 0
-                        self._rt_streaming = True
-                        try:
-                            enriched = self._enrich_measurement(measurement)
-                        except Exception:
-                            # A measurement that can't be enriched is still worth more than a dropped connection.
-                            _LOGGER.exception("Error enriching a live measurement of home %s", self._home_id)
-                            enriched = measurement
-                        try:
-                            callback(enriched)
-                        except Exception:
-                            _LOGGER.exception("Error in rt_subscribe callback")
-            except Exception as err:  # noqa: BLE001
-                error = err
-            finally:
-                self._rt_streaming = False
-
-            if isinstance(error, LiveStreamError) and error.code == "device_not_streamable" and error.device_id:
-                # Leave the device out of the next connections, so that it doesn't hold back the others.
-                self._rt_unstreamable[error.device_id] = time.monotonic() + NO_LIVE_DEVICES_RETRY_DELAY
-            consecutive_401 = consecutive_401 + 1 if isinstance(error, InvalidLoginError) else 0
-            delay = _live_retry_delay(error, attempt, consecutive_401)
-            if error is not None:
-                self._rt_report(error, on_error, stopping=delay is None)
-            if delay is None:
-                return
-            if delay > 0:
-                await _sleep(delay)
-            attempt += 1
-
-    async def _next_live_measurement(self, stream: AsyncGenerator[LiveMeasurement, None]) -> LiveMeasurement | None:
-        """Return the next measurement of the stream, or None when the stream has ended.
-
-        :raises TimeoutError: No measurement arrived within `LIVE_NO_MEASUREMENT_TIMEOUT` seconds.
-        """
-        watchdog = asyncio.timeout(LIVE_NO_MEASUREMENT_TIMEOUT)
-        try:
-            async with watchdog:
-                return await anext(stream, None)
-        except TimeoutError:
-            if not watchdog.expired():
-                # The stream's own timeout, such as the socket read timeout.
-                raise
-            raise TimeoutError(
-                f"No live measurement for home {self._home_id} in {LIVE_NO_MEASUREMENT_TIMEOUT} s",
-            ) from None
-
-    async def _rt_device_ids(self) -> list[str]:
-        """Discover the home's live devices and return the ids of the ones to stream.
-
-        Devices that the server said can't stream are left out for `NO_LIVE_DEVICES_RETRY_DELAY` seconds. An
-        empty discovery after a non-empty one counts as a hiccup of the API, so the last known devices are used.
-        """
-        devices = await self.update_live_event_devices()
-        if devices:
-            self._rt_known_device_ids = [device.id for device in devices]
-        elif self._rt_known_device_ids:
-            _LOGGER.warning("Home %s: live device discovery found no devices, using the last known ones", self._home_id)
-        else:
-            raise RealTimeConsumptionDisabledError(
-                f"Home {self._home_id} has no live devices, or the token lacks the data-api-meters-read scope",
-            )
-
-        now = time.monotonic()
-        self._rt_unstreamable = {device_id: until for device_id, until in self._rt_unstreamable.items() if until > now}
-        device_ids = [device_id for device_id in self._rt_known_device_ids if device_id not in self._rt_unstreamable]
-        if not device_ids:
-            raise RealTimeConsumptionDisabledError(f"None of the live devices of home {self._home_id} can stream")
-        if len(device_ids) > MAX_LIVE_EVENT_DEVICES:
-            _LOGGER.warning(
-                "Home %s has %d live devices, streaming the first %d",
-                self._home_id,
-                len(device_ids),
-                MAX_LIVE_EVENT_DEVICES,
-            )
-        return device_ids[:MAX_LIVE_EVENT_DEVICES]
-
-    def _rt_report(
-        self,
-        error: Exception,
-        on_error: Callable[[Exception], None] | None,
-        *,
-        stopping: bool,
-    ) -> None:
-        """Pass a live stream error to `on_error`, or log it when there is none.
-
-        Unexpected errors are always logged, with their traceback.
-        """
-        if not isinstance(error, _EXPECTED_LIVE_ERRORS):
-            _LOGGER.error("Unexpected error in the live stream of home %s", self._home_id, exc_info=error)
-        elif on_error is None:
-            _LOGGER.log(
-                logging.ERROR if stopping else logging.WARNING,
-                "Live stream of home %s: %s: %s, %s",
-                self._home_id,
-                type(error).__name__,
-                error,
-                "stopping" if stopping else "retrying",
-            )
-        if on_error is not None:
-            try:
-                on_error(error)
-            except Exception:
-                _LOGGER.exception("Error in rt_subscribe on_error callback")
+        return self._live_stream is not None and self._live_stream.streaming
 
     def _enrich_measurement(self, measurement: LiveMeasurement) -> LiveMeasurement:
         """Return the measurement with the values pyTibber derives, and update the peak hour."""
@@ -658,31 +444,50 @@ class TibberHome:
         if last_meter_production is not None:
             last_meter_production = max(0.0, last_meter_production)
 
-        estimated_hour_consumption = None
-        if (timestamp := measurement.timestamp) is not None:
-            window = self._rt_power.setdefault(measurement.device_id, deque())
-            while window and window[0][0] < timestamp - LIVE_POWER_WINDOW:
-                window.popleft()
-            if power is not None:
-                window.append((timestamp, power / 1000))
-            if (current_hour := measurement.accumulated_consumption_last_hour) is not None:
-                local_time = timestamp.astimezone(self._tibber_control.time_zone)
-                if window:
-                    average_kw = sum(kw for _, kw in window) / len(window)
-                    seconds_left = 3600 - (local_time.minute * 60 + local_time.second)
-                    estimated_hour_consumption = round(current_hour + average_kw * seconds_left / 3600, 3)
-                consumption = self._hourly_consumption_data
-                if consumption.peak_hour and current_hour > consumption.peak_hour:
-                    consumption.peak_hour = round(current_hour, 2)
-                    consumption.peak_hour_time = local_time
+        estimate = None
+        if measurement.timestamp is not None:
+            current_hour = measurement.accumulated_consumption_last_hour
+            estimate = self._estimate_hour_consumption(
+                measurement.device_id,
+                measurement.timestamp,
+                power,
+                current_hour,
+            )
+            if current_hour is not None:
+                self._update_peak_hour(current_hour, measurement.timestamp)
 
         return replace(
             measurement,
             power=power,
             power_production=power_production,
             last_meter_production=last_meter_production,
-            estimated_hour_consumption=estimated_hour_consumption,
+            estimated_hour_consumption=estimate,
         )
+
+    def _estimate_hour_consumption(
+        self,
+        device_id: str,
+        timestamp: dt.datetime,
+        power: float | None,
+        current_hour: float | None,
+    ) -> float | None:
+        window = self._power_readings.setdefault(device_id, deque())
+        while window and window[0][0] < timestamp - LIVE_POWER_WINDOW:
+            window.popleft()
+        if power is not None:
+            window.append((timestamp, power / 1000))
+        if not window or current_hour is None:
+            return None
+        average_kw = sum(kw for _, kw in window) / len(window)
+        local_time = timestamp.astimezone(self._tibber_control.time_zone)
+        seconds_left = 3600 - (local_time.minute * 60 + local_time.second)
+        return round(current_hour + average_kw * seconds_left / 3600, 3)
+
+    def _update_peak_hour(self, current_hour: float, timestamp: dt.datetime) -> None:
+        consumption = self._hourly_consumption_data
+        if consumption.peak_hour and current_hour > consumption.peak_hour:
+            consumption.peak_hour = round(current_hour, 2)
+            consumption.peak_hour_time = timestamp.astimezone(self._tibber_control.time_zone)
 
     async def get_historic_data(
         self,
