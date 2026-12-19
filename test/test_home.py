@@ -1029,6 +1029,56 @@ async def test_rt_loop_other_4xx_retries_slowly(home: tibber.TibberHome, stream:
 @pytest.mark.usefixtures("discover")
 @pytest.mark.parametrize(
     "error",
+    [
+        aiohttp.ClientPayloadError("Response payload is not completed"),
+        aiohttp.ServerDisconnectedError(),
+        aiohttp.ClientOSError(104, "Connection reset by peer"),
+    ],
+    ids=["payload", "server_disconnected", "connection_reset"],
+)
+async def test_rt_loop_reconnects_quietly_when_a_streaming_connection_is_cut(
+    home: tibber.TibberHome,
+    stream: _ScriptedStream,
+    error: Exception,
+) -> None:
+    """A connection that is cut after it delivered a measurement ends like a closed one, without an error."""
+    stream.scripts = [[_measurement(), error], [_measurement()]]
+    callback = MagicMock()
+    errors: list[Exception] = []
+
+    with _sleeps(stop_at=2) as sleep:
+        task = await _run_live_loop(home, callback, errors.append)
+
+    assert task.cancelled()
+    assert errors == []
+    assert _delays(sleep) == [1 + 1, 1 + 1]
+    assert callback.call_count == 2
+    assert stream.closed == 2
+
+
+@pytest.mark.usefixtures("discover")
+async def test_rt_loop_reports_a_cut_connection_that_delivered_no_measurement(
+    home: tibber.TibberHome,
+    stream: _ScriptedStream,
+) -> None:
+    """A cut is only quiet once: when the next connection is cut before a measurement, that is reported."""
+    error = aiohttp.ClientPayloadError("Response payload is not completed")
+    stream.scripts = [[_measurement(), aiohttp.ClientPayloadError("cut")], [error], [_measurement()]]
+    callback = MagicMock()
+    errors: list[Exception] = []
+
+    with _sleeps(stop_at=3) as sleep:
+        task = await _run_live_loop(home, callback, errors.append)
+
+    assert task.cancelled()
+    assert errors == [error]
+    assert _delays(sleep) == [1 + 1, 1 + 2, 1 + 1]
+    assert callback.call_count == 2
+
+
+@pytest.mark.usefixtures("discover")
+@pytest.mark.parametrize(
+    "error",
     [InsufficientScopeError(403, "Forbidden", "HTTP_403"), FatalHttpExceptionError(403, "Forbidden", "HTTP_403")],
     ids=["insufficient_scope", "forbidden"],
 )
