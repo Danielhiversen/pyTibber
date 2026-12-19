@@ -9,7 +9,7 @@ import logging
 import random
 import time
 import warnings
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import aiohttp
 from gql import gql
@@ -59,6 +59,9 @@ def _price_period_start(local_start: dt.datetime, resolution: str) -> dt.datetim
         return local_start.replace(minute=0, second=0, microsecond=0)
     day = _start_of_day(local_start.date(), local_start.tzinfo)
     return day if resolution == RESOLUTION_DAILY else day.replace(day=1)
+
+
+_EPOCH: Final = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
 
 def _mean_price(prices: list[float]) -> float:
@@ -257,14 +260,33 @@ class TibberHome:
         self._update_has_real_time_consumption(self._extract_real_time_consumption_enabled(data))
 
     async def get_prices(self, start: dt.datetime, end: dt.datetime) -> list[PriceInterval]:
-        """Get the 15-minute prices from `start` up to `end` from the Data API.
+        """Get the 15-minute prices from `start` up to `end`.
 
-        Does not change `prices`. See `TibberDataAPI.get_prices` for the errors raised.
+        Published prices never change, so a range that `prices` has completely is answered from it without
+        a request. Any other range is fetched from the Data API. Does not change `prices`. See
+        `TibberDataAPI.get_prices` for the errors raised.
         """
+        if (known := self._known_prices(start, end)) is not None:
+            return known
         prices = await self._tibber_control.data_api.get_prices(self._home_id, start, end)
         if prices.currency:
             self._currency = prices.currency
         return prices.intervals
+
+    def _known_prices(self, start: dt.datetime, end: dt.datetime) -> list[PriceInterval] | None:
+        """Return the intervals of `prices` from `start` up to `end`, or None when `prices` lacks one of them."""
+        if start.utcoffset() is None or end.utcoffset() is None:
+            return None
+        # The range begins with the interval that starts at `start`, or else with the next one.
+        expected = start.astimezone(dt.UTC)
+        if past_interval_start := (expected - _EPOCH) % PRICE_INTERVAL_DURATION:
+            expected += PRICE_INTERVAL_DURATION - past_interval_start
+        known = [interval for interval in self.prices if start <= interval.start < end]
+        for interval in known:
+            if interval.start != expected:
+                return None
+            expected += PRICE_INTERVAL_DURATION
+        return known if expected >= end else None
 
     def _first_unknown_price_start(self, start: dt.datetime) -> dt.datetime:
         """Return the start of the first 15-minute interval from `start` on that `prices` doesn't have.

@@ -1534,6 +1534,44 @@ async def test_get_prices_does_not_change_prices(
     assert home.prices == []
 
 
+async def test_get_prices_answers_from_the_known_prices(
+    home: tibber.TibberHome,
+    mock_websession: MagicMock,
+) -> None:
+    """A range that `prices` has completely is answered without a request, as published prices never change."""
+    home.prices = _price_intervals("2026-01-01T00:00:00+00:00", 8)
+    start = dt.datetime(2026, 1, 1, 0, 20, tzinfo=dt.UTC)
+
+    assert await home.get_prices(start, start + dt.timedelta(minutes=40)) == home.prices[2:4]
+    mock_websession.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("known", "end"),
+    [
+        (slice(0, 8), dt.datetime(2026, 1, 1, 2, 15, tzinfo=dt.UTC)),
+        (slice(2, 8), dt.datetime(2026, 1, 1, 2, tzinfo=dt.UTC)),
+        (slice(0, 8, 2), dt.datetime(2026, 1, 1, 2, tzinfo=dt.UTC)),
+    ],
+    ids=["ends_after_the_known_prices", "starts_before_the_known_prices", "hole_in_the_known_prices"],
+)
+async def test_get_prices_fetches_a_range_that_the_known_prices_lack(
+    home: tibber.TibberHome,
+    mock_websession: MagicMock,
+    known: slice,
+    end: dt.datetime,
+) -> None:
+    """A range that `prices` doesn't have completely is fetched from the Data API."""
+    home.prices = _price_intervals("2026-01-01T00:00:00+00:00", 8)[known]
+    fetched = _price_item("2026-01-01T00:00:00+00:00", 9.0)
+    mock_websession.request = AsyncMock(return_value=_json_response({"items": [fetched], "next": None}))
+
+    assert await home.get_prices(dt.datetime(2026, 1, 1, tzinfo=dt.UTC), end) == [
+        _interval("2026-01-01T00:00:00+00:00", 9.0),
+    ]
+    mock_websession.request.assert_awaited_once()
+
+
 async def test_current_price_data(
     home: tibber.TibberHome,
     frozen_clock: type[FixedDateTime],
