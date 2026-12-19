@@ -15,6 +15,13 @@ class RealTimeConsumptionDisabledError(TibberError):
     """
 
 
+class NoLiveMeasurementError(TibberError, TimeoutError):
+    """An open live connection delivered no measurement in time, as with a meter that is offline.
+
+    Passed to the `on_error` callback of `TibberHome.subscribe_live_measurements`. The loop reconnects.
+    """
+
+
 class UserAgentMissingError(TibberError):
     """Exception raised when user agent is missing."""
 
