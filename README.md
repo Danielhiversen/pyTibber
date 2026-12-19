@@ -146,7 +146,8 @@ Each connection discovers the home's live devices and subscribes to the first fi
 IDs. Pass `max_devices` to `subscribe_live_measurements` to stream fewer: with `max_devices=1` a home with several meters
 always streams the same one, also while that meter is not streamable. The subscription reconnects if the
 stream ends or goes two minutes without a measurement. The optional `on_error` callback receives discovery
-and stream errors. A connection that ends without an error and before its first measurement is only logged,
+and stream errors; two minutes without a measurement is a `NoLiveMeasurementError`, which is also a
+`TimeoutError`. A connection that ends without an error and before its first measurement is only logged,
 at debug level.
 
 The optional `on_state_change` callback receives a `LiveStreamState`: `STREAMING` when a connection delivers

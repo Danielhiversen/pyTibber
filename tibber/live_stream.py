@@ -17,6 +17,7 @@ from .exceptions import (
     HttpExceptionError,
     InvalidLoginError,
     LiveStreamError,
+    NoLiveMeasurementError,
     RateLimitExceededError,
     RealTimeConsumptionDisabledError,
 )
@@ -47,10 +48,6 @@ _EXPECTED_LIVE_ERRORS: Final = (
     LiveStreamError,
     RealTimeConsumptionDisabledError,
 )
-
-
-class _NoMeasurementError(TimeoutError):
-    """An open connection delivered no measurement for `LIVE_NO_MEASUREMENT_TIMEOUT` seconds."""
 
 
 def _reconnect_delay(attempt: int) -> float:
@@ -225,7 +222,7 @@ class LiveStream:
         if isinstance(error, LiveStreamError):
             return self._stream_error_delay(error)
         meter_stays_silent = (
-            isinstance(error, _NoMeasurementError)
+            isinstance(error, NoLiveMeasurementError)
             and self._silent_connections > LIVE_SILENT_CONNECTIONS_BEFORE_SLOW_RETRY
         )
         return LIVE_SLOW_RETRY_DELAY if meter_stays_silent else _reconnect_delay(self._attempt)
@@ -252,7 +249,7 @@ class LiveStream:
     async def _next_live_measurement(self, stream: AsyncGenerator[LiveMeasurement, None]) -> LiveMeasurement | None:
         """Return the next measurement of the stream, or None when the stream has ended.
 
-        :raises TimeoutError: No measurement arrived within `LIVE_NO_MEASUREMENT_TIMEOUT` seconds.
+        :raises NoLiveMeasurementError: No measurement arrived within `LIVE_NO_MEASUREMENT_TIMEOUT` seconds.
         """
         watchdog = asyncio.timeout(LIVE_NO_MEASUREMENT_TIMEOUT)
         try:
@@ -263,7 +260,7 @@ class LiveStream:
                 # The stream's own timeout, such as the socket read timeout.
                 raise
             self._silent_connections += 1
-            raise _NoMeasurementError(
+            raise NoLiveMeasurementError(
                 f"No live measurement for home {self._home.home_id} in {LIVE_NO_MEASUREMENT_TIMEOUT} s",
             ) from None
 

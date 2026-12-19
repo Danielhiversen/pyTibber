@@ -870,6 +870,7 @@ async def test_rt_loop_reconnects_without_measurements(
 
     assert task.cancelled()
     [(error, running, closed)] = errors
+    assert isinstance(error, tibber.NoLiveMeasurementError)
     assert isinstance(error, TimeoutError)
     assert str(error) == f"No live measurement for home {HOME_ID} in 0.01 s"
     assert not running
