@@ -126,9 +126,14 @@ An empty list means no devices are available to this token, which can also indic
 `data-api-meters-read` scope. When discovery returns multiple devices, the home peak comes from
 hourly consumption data. Individual live measurements still include the device's own estimate.
 
+`rt_subscription_running` is True only after the first measurement of a connection, and False again
+during each reconnect. Before, it was True while the websocket subscription was up.
+The Data API's live measurement has no `powerReactive`, so `LiveMeasurement` has no field for it.
+
 Each connection discovers the home's live devices and subscribes to the first five. The subscription
 reconnects if the stream ends or goes two minutes without a measurement. The optional `on_error`
-callback receives discovery and stream errors.
+callback receives discovery and stream errors. A connection that ends without an error and before
+its first measurement is only logged, at debug level.
 
 - A 403 stops the subscription. A first 401 retries immediately so the library can fetch a fresh token.
   Repeated 401s and other permanent client errors retry after 15 minutes.
@@ -137,7 +142,8 @@ callback receives discovery and stream errors.
 - When `device_not_streamable` names one of several devices, the library reconnects without that device
   and tries it again after 15 minutes, which briefly interrupts the stream.
 - Transient failures use exponential backoff with jitter. A rate-limited request waits at least as long
-  as the reconnect backoff. The library honors positive stream `retryAfter` values within 1 second to 1 hour.
+  as the reconnect backoff. The library honors positive stream `retryAfter` values within 1 second to 1 hour,
+  and also waits at least as long as the reconnect backoff.
 
 The library is used as part of Home Assistant.
 

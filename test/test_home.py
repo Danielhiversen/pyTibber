@@ -675,6 +675,23 @@ async def test_rt_loop_reconnects_after_stream_end(
 
 
 @pytest.mark.usefixtures("discover")
+async def test_rt_loop_logs_a_stream_that_ends_without_a_measurement(
+    home: tibber.TibberHome,
+    stream: _ScriptedStream,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a connection that ends before its first measurement is logged, at debug level."""
+    stream.scripts = [[_measurement()], []]
+
+    with caplog.at_level(logging.DEBUG, logger="tibber.live_stream"), _sleeps(stop_at=2):
+        await _run_live_loop(home)
+
+    ended = [record for record in caplog.records if "ended without a measurement" in record.getMessage()]
+    assert [record.levelno for record in ended] == [logging.DEBUG]
+    assert HOME_ID in ended[0].getMessage()
+
+
+@pytest.mark.usefixtures("discover")
 @pytest.mark.parametrize(
     "error",
     [TimeoutError(), aiohttp.ClientConnectionError(), RetryableHttpExceptionError(503, "Service Unavailable")],
@@ -790,6 +807,7 @@ async def test_rt_loop_stream_error_backs_off(
         (LiveStreamError("evicted", transient=False, retry_after=10), 300),
         (LiveStreamError("device_not_streamable", transient=False, retry_after=42), 42),
         (LiveStreamError("invalid_request", transient=False, retry_after=30), 30),
+        (LiveStreamError("invalid_request", transient=False, retry_after=1), 1 + 1),
         (LiveStreamError("invalid_request", transient=False), 900),
     ],
     ids=[
@@ -798,6 +816,7 @@ async def test_rt_loop_stream_error_backs_off(
         "evicted_asks_shorter",
         "device_not_streamable",
         "permanent_with_retry_after",
+        "permanent_with_retry_after_below_backoff",
         "permanent_without_retry_after",
     ],
 )
@@ -807,7 +826,7 @@ async def test_rt_loop_stream_error_delay(
     error: LiveStreamError,
     delay: float,
 ) -> None:
-    """An eviction waits at least five minutes and other permanent errors honor a server delay."""
+    """An eviction waits at least five minutes, other errors the server delay but at least the backoff."""
     stream.scripts = [[error]]
 
     with _sleeps(stop_at=1) as sleep:
