@@ -495,6 +495,7 @@ async def test_currency_falls_back_to_country(home: tibber.TibberHome, country: 
 # Live data from the Data API.
 #
 DEVICE = LiveEventDevice(id="pulse-1", type="tibber pulse")
+OTHER_DEVICE = LiveEventDevice(id="pulse-2", type="tibber pulse")
 LIVE_TIME = dt.datetime(2026, 5, 6, 12, 30, tzinfo=dt.UTC)
 STAY_OPEN = None
 """A stream script item: the connection stays open without data until it is cancelled."""
@@ -836,6 +837,50 @@ async def test_rt_loop_rediscovers_after_unstreamable_device(
     assert stream.device_ids == [[DEVICE.id], [DEVICE.id]]
     assert discover.await_count == 2
     callback.assert_called_once()
+
+
+async def test_rt_loop_streams_the_other_devices_without_an_unstreamable_device(
+    home: tibber.TibberHome,
+    discover: AsyncMock,
+    stream: _ScriptedStream,
+) -> None:
+    """An unstreamable device is left out, so the home's other devices stream after a short backoff."""
+    discover.return_value = [DEVICE, OTHER_DEVICE]
+    error = LiveStreamError("device_not_streamable", transient=False, device_id=OTHER_DEVICE.id)
+    stream.scripts = [[error], [_measurement()]]
+    callback = MagicMock()
+    errors: list[Exception] = []
+
+    with _sleeps(stop_at=2) as sleep:
+        await _run_live_loop(home, callback, errors.append)
+
+    assert errors == [error]
+    assert _delays(sleep) == [1 + 1, 1 + 1]
+    assert stream.device_ids == [[DEVICE.id, OTHER_DEVICE.id], [DEVICE.id]]
+    callback.assert_called_once()
+
+
+async def test_rt_loop_requests_an_unstreamable_device_again_after_the_slow_delay(
+    home: tibber.TibberHome,
+    discover: AsyncMock,
+    stream: _ScriptedStream,
+) -> None:
+    """A stream that runs without an unstreamable device reconnects with it after 15 minutes."""
+    discover.return_value = [DEVICE, OTHER_DEVICE]
+    error = LiveStreamError("device_not_streamable", transient=False, device_id=OTHER_DEVICE.id)
+    stream.scripts = [[error], [_measurement(), _measurement(), STAY_OPEN], []]
+
+    with _sleeps(stop_at=3), patch("tibber.live_stream.time") as clock:
+        clock.monotonic.return_value = 0.0
+
+        def callback(_: LiveMeasurement) -> None:
+            clock.monotonic.return_value += 450
+
+        await _run_live_loop(home, callback)
+
+    both = [DEVICE.id, OTHER_DEVICE.id]
+    assert stream.device_ids == [both, [DEVICE.id], both]
+    assert stream.closed == 3
 
 
 async def test_rt_loop_uses_current_discovery_when_devices_disappear(

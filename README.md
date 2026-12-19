@@ -134,6 +134,8 @@ callback receives discovery and stream errors.
   Repeated 401s and other permanent client errors retry after 15 minutes.
 - Empty discovery and permanent stream errors such as `device_not_streamable` retry after 15 minutes
   by default. If another client takes over the stream (`evicted`), the library waits at least five minutes.
+- When `device_not_streamable` names one of several devices, the library reconnects without that device
+  and tries it again after 15 minutes, which briefly interrupts the stream.
 - Transient failures use exponential backoff with jitter. A rate-limited request waits at least as long
   as the reconnect backoff. The library honors positive stream `retryAfter` values within 1 second to 1 hour.
 
