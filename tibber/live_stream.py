@@ -149,6 +149,8 @@ class LiveStream:
             async with aclosing(stream):
                 while not self._stopping:
                     measurement = await self._next_live_measurement(stream)
+                    if measurement is None and not self.streaming:
+                        _LOGGER.debug("Live stream of home %s ended without a measurement", self._home.home_id)
                     if measurement is None or self._stopping:
                         break
                     self._attempt = 0
@@ -191,7 +193,7 @@ class LiveStream:
         if error.code == "device_not_streamable" and self._exclude_device(error):
             return _reconnect_delay(self._attempt)
         if error.retry_after is not None:
-            return error.retry_after
+            return max(error.retry_after, _reconnect_delay(self._attempt))
         if error.transient and error.code != "device_not_streamable":
             return _reconnect_delay(self._attempt)
         return LIVE_SLOW_RETRY_DELAY
