@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from asyncio import sleep as _sleep
 from contextlib import aclosing
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final
@@ -69,41 +68,58 @@ class LiveStream:
         self._attempt = 0
         self._previous_unauthorized = False
         self.streaming = False
-        self.task = asyncio.create_task(self._run(callback, on_error))
+        self._callback = callback
+        self._on_error = on_error
+        self._stopping = False
+        self.task: asyncio.Task[None] | None = None
+
+    @property
+    def stopping(self) -> bool:
+        """Return whether the subscriber requested shutdown."""
+        return self._stopping
+
+    def start(self) -> None:
+        """Start this subscription once."""
+        if self.task is not None or self._stopping:
+            raise RuntimeError("Subscription already started or stopped")
+        self.task = asyncio.create_task(self._run())
 
     def cancel(self) -> None:
-        """Request cancellation, including when the task is waiting to reconnect."""
-        if not self.task.cancelling():
-            self.task.cancel()
+        """Request shutdown independently of watchdog cancellation."""
+        if self._stopping:
+            return
+        self._stopping = True
         self.streaming = False
+        if self.task is not None:
+            self.task.cancel()
 
     async def stop(self) -> None:
         """Cancel and wait for the stream to release its connection."""
         self.cancel()
-        await asyncio.gather(self.task, return_exceptions=True)
+        if self.task is not None:
+            await asyncio.gather(self.task, return_exceptions=True)
 
-    async def _run(
-        self,
-        callback: Callable[[LiveMeasurement], None],
-        on_error: Callable[[Exception], None] | None,
-    ) -> None:
+    async def _run(self) -> None:
         """Reconnect until cancelled or a permanent authorization error occurs."""
-        while True:
+        while not self._stopping:
             try:
-                await self._stream_once(callback)
+                await self._stream_once()
             except Exception as error:  # noqa: BLE001
                 delay = self._retry_delay(error)
-                self._report(error, on_error, stopping=delay is None)
+                self._previous_unauthorized = isinstance(error, InvalidLoginError)
+                self._report(error, stopping=delay is None)
                 if delay is None:
                     return
             else:
                 self._previous_unauthorized = False
                 delay = _reconnect_delay(self._attempt)
+            if self._stopping:
+                return
             if delay > 0:
-                await _sleep(delay)
-            self._attempt = min(self._attempt + 1, LIVE_RECONNECT_MAX_DELAY.bit_length())
+                await asyncio.sleep(delay)
+            self._attempt += 1
 
-    async def _stream_once(self, callback: Callable[[LiveMeasurement], None]) -> None:
+    async def _stream_once(self) -> None:
         """Discover the current devices and dispatch measurements until the connection ends."""
         devices = await self._home.update_live_event_devices()
         if not devices:
@@ -121,32 +137,31 @@ class LiveStream:
         stream = self._data_api.stream_live_events(self._home.home_id, device_ids)
         try:
             async with aclosing(stream):
-                while (measurement := await self._next_live_measurement(stream)) is not None:
+                while not self._stopping:
+                    measurement = await self._next_live_measurement(stream)
+                    if measurement is None or self._stopping:
+                        break
                     self._attempt = 0
-                    self._previous_unauthorized = False
                     self.streaming = True
-                    self._dispatch(measurement, callback)
+                    self._dispatch(measurement)
         finally:
             self.streaming = False
 
-    def _dispatch(self, measurement: LiveMeasurement, callback: Callable[[LiveMeasurement], None]) -> None:
+    def _dispatch(self, measurement: LiveMeasurement) -> None:
         """Deliver the original measurement if enrichment fails."""
         try:
             measurement = self._enrich(measurement)
         except Exception:
             _LOGGER.exception("Error enriching a live measurement of home %s", self._home.home_id)
         try:
-            callback(measurement)
+            self._callback(measurement)
         except Exception:
             _LOGGER.exception("Error in rt_subscribe callback")
 
     def _retry_delay(self, error: Exception) -> float | None:
         """Return seconds until the next discovery, or None to stop."""
         if isinstance(error, InvalidLoginError):
-            delay = LIVE_SLOW_RETRY_DELAY if self._previous_unauthorized else 0
-            self._previous_unauthorized = True
-            return delay
-        self._previous_unauthorized = False
+            return LIVE_SLOW_RETRY_DELAY if self._previous_unauthorized else 0
         if isinstance(error, HttpExceptionError) and error.status == HTTPStatus.FORBIDDEN:
             return None
         if isinstance(error, RateLimitExceededError):
@@ -186,7 +201,6 @@ class LiveStream:
     def _report(
         self,
         error: Exception,
-        on_error: Callable[[Exception], None] | None,
         *,
         stopping: bool,
     ) -> None:
@@ -196,7 +210,7 @@ class LiveStream:
         """
         if not isinstance(error, _EXPECTED_LIVE_ERRORS):
             _LOGGER.error("Unexpected error in the live stream of home %s", self._home.home_id, exc_info=error)
-        elif on_error is None:
+        elif self._on_error is None:
             _LOGGER.log(
                 logging.ERROR if stopping else logging.WARNING,
                 "Live stream of home %s: %s: %s, %s",
@@ -205,8 +219,8 @@ class LiveStream:
                 error,
                 "stopping" if stopping else "retrying",
             )
-        if on_error is not None:
+        if self._on_error is not None:
             try:
-                on_error(error)
+                self._on_error(error)
             except Exception:
                 _LOGGER.exception("Error in rt_subscribe on_error callback")
