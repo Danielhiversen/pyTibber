@@ -385,6 +385,9 @@ class TibberDataAPI:
         """
         if start.utcoffset() is None or end.utcoffset() is None:
             raise ValueError("Price times must be timezone aware")
+        # Compare instants so the two occurrences of a repeated local time stay distinct.
+        start = start.astimezone(dt.UTC)
+        end = end.astimezone(dt.UTC)
         if end <= start:
             return Prices(currency=None, intervals=[])
         url = f"{DATA_API_ENDPOINT}/v1/homes/{home_id}/prices"

@@ -275,6 +275,21 @@ async def test_update_prices_clears_prices_when_not_available(
     assert home.prices == []
 
 
+async def test_get_prices_between_the_two_occurrences_of_the_same_hour(
+    home_in_oslo: tibber.TibberHome,
+    tibber_connection: tibber.Tibber,
+    mock_websession: MagicMock,
+) -> None:
+    """The two local 02:00s when summer time ends are an hour apart."""
+    start = dt.datetime(2026, 10, 25, 2, tzinfo=tibber_connection.time_zone)
+    end = start.replace(fold=1)
+    items = [_price_item(f"2026-10-25T02:00:00{offset}", 1.0) for offset in ("+02:00", "+01:00")]
+    mock_websession.request = AsyncMock(return_value=_json_response({"items": items}))
+
+    assert await home_in_oslo.get_prices(start, end) == [_interval("2026-10-25T02:00:00+02:00", 1.0)]
+    assert mock_websession.request.await_args.kwargs["params"] == {"since": "2026-10-25T00:00:00Z"}
+
+
 async def test_get_prices_does_not_change_prices(
     home: tibber.TibberHome,
     mock_websession: MagicMock,
