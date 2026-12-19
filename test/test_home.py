@@ -479,12 +479,6 @@ async def test_currency_falls_back_to_country(home: tibber.TibberHome, country: 
 
 # Live data from the Data API.
 #
-# `rt_subscribe` runs the live loop in a background task, which waits between connections through
-# `tibber.live_stream._sleep`. `_sleeps` replaces that helper with a mock that records the delays without
-# waiting and ends the loop by raising CancelledError. Patching `asyncio.sleep` instead
-# would replace `asyncio.sleep` everywhere, these tests and pytest-asyncio included. `_sleeps` also
-# makes the backoff deterministic by having `random.uniform` return its upper bound.
-
 DEVICE = LiveEventDevice(id="pulse-1", type="tibber pulse")
 LIVE_TIME = dt.datetime(2026, 5, 6, 12, 30, tzinfo=dt.UTC)
 STAY_OPEN = None
@@ -545,7 +539,11 @@ def stream(tibber_connection: tibber.Tibber, monkeypatch: pytest.MonkeyPatch) ->
 def _sleeps(stop_at: int) -> Iterator[AsyncMock]:
     """Record the live loop's sleeps without waiting, and end the loop at sleep number `stop_at`."""
     sleep = AsyncMock(side_effect=[*[None] * (stop_at - 1), asyncio.CancelledError])
-    with patch("tibber.live_stream._sleep", sleep), patch("tibber.live_stream.random.uniform", lambda _low, high: high):
+    with (
+        patch("tibber.live_stream.asyncio", wraps=asyncio) as runtime,
+        patch("tibber.live_stream.random.uniform", lambda _low, high: high),
+    ):
+        runtime.sleep = sleep
         yield sleep
 
 
@@ -588,7 +586,10 @@ async def test_rt_subscribe_delivers_enriched_measurement(home: tibber.TibberHom
 
 
 @pytest.mark.usefixtures("discover")
-async def test_rt_subscribe_twice_raises(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+async def test_rt_resubscribe_waits_for_previous_stream_to_close(
+    home: tibber.TibberHome,
+    stream: _ScriptedStream,
+) -> None:
     """A home can subscribe again as soon as it unsubscribes from the current stream."""
     stream.scripts = [[_measurement(), STAY_OPEN], [_measurement(), STAY_OPEN]]
     delivered = asyncio.Event()
@@ -601,6 +602,7 @@ async def test_rt_subscribe_twice_raises(home: tibber.TibberHome, stream: _Scrip
     home.rt_unsubscribe()
     delivered.clear()
     await home.rt_subscribe(lambda _: delivered.set())
+    assert stream.closed == 1
     await asyncio.wait_for(delivered.wait(), timeout=1)
     await home.rt_disconnect()
     assert stream.closed == 2
@@ -906,11 +908,16 @@ async def test_rt_loop_401_retries_once_then_backs_off(home: tibber.TibberHome, 
 
 
 @pytest.mark.usefixtures("discover")
-async def test_rt_loop_401_after_reconnect_retries_again(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+@pytest.mark.parametrize("intervening", [_measurement(), TimeoutError()])
+async def test_rt_loop_401_after_reconnect_retries_again(
+    home: tibber.TibberHome,
+    stream: _ScriptedStream,
+    intervening: LiveMeasurement | Exception,
+) -> None:
     """Only 401s in a row back off, a connection in between starts the count again."""
     stream.scripts = [
         [InvalidLoginError(401, "Invalid token")],
-        [_measurement()],
+        [intervening],
         [InvalidLoginError(401, "Invalid token")],
         [],
     ]
@@ -1194,3 +1201,62 @@ async def test_enrich_updates_peak_hour(home: tibber.TibberHome) -> None:
     )
     assert home.peak_hour == 1.23
     assert home.peak_hour_time == LIVE_TIME
+
+
+@pytest.mark.usefixtures("discover")
+async def test_unsubscribe_stops_buffered_measurements(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+    stream.scripts = [[_measurement(), _measurement()]]
+    received = []
+
+    def unsubscribe(measurement: LiveMeasurement) -> None:
+        received.append(measurement)
+        home.rt_unsubscribe()
+
+    await home.rt_subscribe(unsubscribe)
+    await asyncio.sleep(0)
+    await home.rt_disconnect()
+    assert len(received) == 1
+    assert not home.rt_subscription_running
+
+
+async def test_disconnect_during_backoff(home: tibber.TibberHome, discover: AsyncMock) -> None:
+    discover.return_value = []
+    waiting = asyncio.Event()
+    await home.rt_subscribe(MagicMock(), on_error=lambda _: waiting.set())
+    await asyncio.wait_for(waiting.wait(), timeout=1)
+    await asyncio.wait_for(home.rt_disconnect(), timeout=1)
+    discover.assert_awaited_once()
+
+
+async def test_multiple_meters_keep_hourly_peak(home: tibber.TibberHome) -> None:
+    home.live_event_devices = [DEVICE, LiveEventDevice("second", "watty")]
+    home._hourly_consumption_data.peak_hour = 1.0  # noqa: SLF001
+    home._enrich_measurement(_measurement(device_id="second", accumulated_consumption_last_hour=2.0))  # noqa: SLF001
+    assert home.peak_hour == 1.0
+
+
+async def test_unsubscribe_during_watchdog_cancellation(
+    home: tibber.TibberHome,
+    tibber_connection: tibber.Tibber,
+    discover: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsubscribe after the timeout calls cancel but before its cancellation is delivered."""
+    stopped = asyncio.Event()
+
+    async def idle_stream(_home_id: str, _devices: Sequence[str]) -> AsyncIterator[LiveMeasurement]:
+        # The zero-second watchdog has already queued its cancellation for this turn.
+        loop = asyncio.get_running_loop()
+        loop.call_soon(home.rt_unsubscribe)
+        loop.call_soon(stopped.set)
+        await asyncio.Event().wait()
+        yield _measurement()
+
+    monkeypatch.setattr(tibber_connection.data_api, "stream_live_events", idle_stream)
+    errors = MagicMock()
+    with patch("tibber.live_stream.LIVE_NO_MEASUREMENT_TIMEOUT", 0):
+        await home.rt_subscribe(MagicMock(), on_error=errors)
+        await asyncio.wait_for(stopped.wait(), timeout=1)
+        await home.rt_disconnect()
+    errors.assert_not_called()
+    discover.assert_awaited_once()

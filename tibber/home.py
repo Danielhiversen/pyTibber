@@ -404,8 +404,8 @@ class TibberHome:
         :param callback: Called with each measurement, enriched when possible.
         :param on_error: Called on stream failures. Unexpected errors are also logged.
         """
-        while (previous := self._live_stream) is not None and not previous.task.done():
-            if not previous.task.cancelling():
+        while (previous := self._live_stream) is not None and previous.task is not None and not previous.task.done():
+            if not previous.stopping:
                 raise RuntimeError("Already subscribed to real time data, call rt_unsubscribe first")
             await previous.stop()
         _LOGGER.debug("Subscribe, %s", self._home_id)
@@ -416,6 +416,7 @@ class TibberHome:
             callback,
             on_error,
         )
+        self._live_stream.start()
 
     def rt_unsubscribe(self) -> None:
         """Stop streaming live measurements. The task is cancelled and ends in the background."""
@@ -453,7 +454,8 @@ class TibberHome:
                 power,
                 current_hour,
             )
-            if current_hour is not None:
+            # Discovery does not identify a primary meter for a multi-device home.
+            if current_hour is not None and len(self.live_event_devices) <= 1:
                 self._update_peak_hour(current_hour, measurement.timestamp)
 
         return replace(

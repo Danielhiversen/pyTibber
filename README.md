@@ -121,6 +121,11 @@ asyncio.run(run())
 Without a `refresh_access_token` callback, the static access token expires after about an hour, and live data
 then stops reconnecting successfully.
 
+To migrate from `has_real_time_consumption`, call `await home.update_live_event_devices()`.
+An empty list means no devices are available to this token, which can also indicate a missing
+`data-api-meters-read` scope. When discovery returns multiple devices, the home peak comes from
+hourly consumption data. Individual live measurements still include the device's own estimate.
+
 Each connection discovers the home's live devices and subscribes to the first five. The subscription
 reconnects if the stream ends or goes two minutes without a measurement. The optional `on_error`
 callback receives discovery and stream errors.

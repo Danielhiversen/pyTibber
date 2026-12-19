@@ -169,3 +169,7 @@ async def test_sse_multiline_crlf_comments() -> None:
 async def test_sse_discards_unterminated_event_at_eof() -> None:
     """An event without its terminating blank line is dropped."""
     assert await _collect([b"event: measurement\n", b"data: x\n"]) == []
+
+
+def test_stream_error_without_transient_is_permanent() -> None:
+    assert parse_stream_error('{"code":"invalid_request"}').transient is False
