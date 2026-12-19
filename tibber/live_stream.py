@@ -148,7 +148,14 @@ class LiveStream:
         try:
             async with aclosing(stream):
                 while not self._stopping:
-                    measurement = await self._next_live_measurement(stream)
+                    try:
+                        measurement = await self._next_live_measurement(stream)
+                    except (aiohttp.ClientPayloadError, aiohttp.ClientConnectionError) as error:
+                        if not self.streaming:
+                            raise
+                        # The server cuts long-lived connections, so this ends the connection like a close does.
+                        _LOGGER.debug("Live stream of home %s was cut: %r", self._home.home_id, error)
+                        break
                     if measurement is None and not self.streaming:
                         _LOGGER.debug("Live stream of home %s ended without a measurement", self._home.home_id)
                     if measurement is None or self._stopping:
