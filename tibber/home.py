@@ -18,7 +18,7 @@ from .gql_queries import (
     HISTORIC_DATA_DATE,
     UPDATE_INFO,
 )
-from .live_events import MAX_LIVE_EVENT_DEVICES
+from .live_events import MAX_LIVE_EVENT_DEVICES, graphql_live_measurement
 from .live_stream import LiveStream
 
 if TYPE_CHECKING:
@@ -445,7 +445,25 @@ class TibberHome:
         self.live_event_devices = await self._tibber_control.data_api.get_live_event_devices(self._home_id)
         return self.live_event_devices
 
-    async def rt_subscribe(
+    @property
+    def has_real_time_consumption(self) -> bool | None:
+        """Return whether Tibber has real time consumption enabled for the home, or None when unknown.
+
+        .. deprecated:: 0.41.0
+            Use `update_live_event_devices()` instead, which also knows what the access token can stream.
+        """
+        warnings.warn(
+            "TibberHome.has_real_time_consumption is deprecated, use update_live_event_devices instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        try:
+            enabled = self.info["viewer"]["home"]["features"]["realTimeConsumptionEnabled"]
+        except (KeyError, TypeError):
+            return None
+        return enabled if isinstance(enabled, bool) else None
+
+    async def subscribe_live_measurements(
         self,
         callback: Callable[[LiveMeasurement], None],
         *,
@@ -483,6 +501,33 @@ class TibberHome:
             max_devices=max_devices,
         )
         self._live_stream.start()
+
+    async def rt_subscribe(
+        self,
+        callback: Callable[..., Any],
+        *,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        """Stream the live measurements of one meter as GraphQL payloads.
+
+        .. deprecated:: 0.41.0
+            Use `subscribe_live_measurements` instead, which delivers `LiveMeasurement`s.
+
+        The callback gets `{"data": {"liveMeasurement": {...}}}` with the GraphQL field names. The payload
+        can't tell meters apart, so one meter is streamed. A measurement without a timestamp is dropped.
+        """
+        warnings.warn(
+            "TibberHome.rt_subscribe is deprecated, use subscribe_live_measurements instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
+        def deliver(measurement: LiveMeasurement) -> None:
+            payload = graphql_live_measurement(measurement, self._tibber_control.time_zone)
+            if payload is not None:
+                callback({"data": {"liveMeasurement": payload}})
+
+        await self.subscribe_live_measurements(deliver, on_error=on_error, max_devices=1)
 
     def rt_unsubscribe(self) -> None:
         """Stop streaming live measurements. The task is cancelled and ends in the background."""

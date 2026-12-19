@@ -68,6 +68,9 @@ UPDATE_INFO = """
           viewer {
             home(id: "%s") {
               appNickname
+              features {
+                realTimeConsumptionEnabled
+              }
               currentSubscription {
                 status
               }
