@@ -429,12 +429,12 @@ class TibberDataAPI:
         return response.get("devices", [])
 
     async def get_live_event_devices(self, home_id: str) -> list[LiveEventDevice]:
-        """Get the devices of a home that can stream live events.
+        """Get the devices of a home that can stream live events, sorted by ID.
 
         Requires the data-api-meters-read scope; without it the API returns an empty list.
         """
         response = await self._make_request("GET", f"/v1/homes/{home_id}/live-events/devices")
-        return [
+        devices = [
             LiveEventDevice(id=device["id"], type=device["type"])
             for device in response.get("devices") or []
             if isinstance(device, dict)
@@ -443,6 +443,8 @@ class TibberDataAPI:
             and isinstance(device.get("type"), str)
             and device["type"]
         ]
+        # The API doesn't promise an order, and a subscription takes the first devices.
+        return sorted(devices, key=lambda device: device.id)
 
     async def stream_live_events(
         self,
@@ -455,7 +457,8 @@ class TibberDataAPI:
         home is allowed, a new connection evicts the old one.
 
         :raises LiveStreamError: The server sent a `stream_error` event.
-        :raises HttpExceptionError: The server answered with a non-200 status.
+        :raises HttpExceptionError: The server answered with a non-200 status, or with something else
+            than an event stream.
         """
         headers = await self._auth_headers("text/event-stream")
         async with self.websession.get(
@@ -466,6 +469,13 @@ class TibberDataAPI:
         ) as response:
             if response.status != HTTPStatus.OK:
                 await self._handle_error_response(response)
+            if response.content_type != "text/event-stream":
+                # Such as a proxy's HTML page, which would otherwise look like a stream that ends at once.
+                raise RetryableHttpExceptionError(
+                    response.status,
+                    f"Expected an event stream, got {response.content_type}",
+                    "INVALID_CONTENT_TYPE",
+                )
             async for event in iter_sse_events(response.content):
                 if event.event == "stream_error":
                     raise parse_stream_error(event.data)
