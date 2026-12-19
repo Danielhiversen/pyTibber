@@ -130,10 +130,16 @@ hourly consumption data. Individual live measurements still include the device's
 during each reconnect. Before, it was True while the websocket subscription was up.
 The Data API's live measurement has no `powerReactive`, so `LiveMeasurement` has no field for it.
 
-Each connection discovers the home's live devices and subscribes to the first five. The subscription
-reconnects if the stream ends or goes two minutes without a measurement. The optional `on_error`
-callback receives discovery and stream errors. A connection that ends without an error and before
-its first measurement is only logged, at debug level.
+Each connection discovers the home's live devices and subscribes to the first five, in the order of their
+IDs. Pass `max_devices` to `rt_subscribe` to stream fewer: with `max_devices=1` a home with several meters
+always streams the same one, also while that meter is not streamable. The subscription reconnects if the
+stream ends or goes two minutes without a measurement. The optional `on_error` callback receives discovery
+and stream errors. A connection that ends without an error and before its first measurement is only logged,
+at debug level.
+
+The optional `on_state_change` callback receives a `LiveStreamState`: `STREAMING` when a connection delivers
+its first measurement, `CONNECTING` when that connection ends, also without an error, and `STOPPED` when the
+subscription ends for good. It is not called when you end the subscription yourself.
 
 - A 403 stops the subscription. A first 401 retries immediately so the library can fetch a fresh token.
   Repeated 401s and other permanent client errors retry after 15 minutes.
@@ -141,6 +147,9 @@ its first measurement is only logged, at debug level.
   by default. If another client takes over the stream (`evicted`), the library waits at least five minutes.
 - When `device_not_streamable` names one of several devices, the library reconnects without that device
   and tries it again after 15 minutes, which briefly interrupts the stream.
+- A meter that is offline keeps its connection open without measurements. From the third such connection
+  in a row, the library waits 15 minutes before it connects again.
+- A 200 response that is not an event stream, such as a proxy's HTML page, is reported as a transient error.
 - Transient failures use exponential backoff with jitter. A rate-limited request waits at least as long
   as the reconnect backoff. The library honors positive stream `retryAfter` values within 1 second to 1 hour,
   and also waits at least as long as the reconnect backoff.

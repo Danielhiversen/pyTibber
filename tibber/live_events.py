@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import math
 from dataclasses import dataclass, fields
+from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from .exceptions import LiveStreamError
@@ -17,6 +18,17 @@ MAX_LIVE_EVENT_DEVICES: Final = 5
 LIVE_EVENTS_READ_TIMEOUT: Final = 60
 LIVE_RECONNECT_MIN_DELAY: Final = 1
 LIVE_RETRY_AFTER_MAX: Final = 3600
+
+
+class LiveStreamState(StrEnum):
+    """What a live subscription is doing, as passed to the `on_state_change` callback of `TibberHome.rt_subscribe`."""
+
+    CONNECTING = "connecting"
+    """The current connection has delivered no measurement yet, or the subscription waits to connect again."""
+    STREAMING = "streaming"
+    """The current connection has delivered a measurement."""
+    STOPPED = "stopped"
+    """The subscription has ended after an error that connecting again can't fix."""
 
 
 @dataclass(frozen=True, slots=True)

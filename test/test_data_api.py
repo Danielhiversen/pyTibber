@@ -496,7 +496,7 @@ def _fake_stream_response(frames: list[bytes], status: int = 200) -> MagicMock:
             for line in frame.splitlines(keepends=True):
                 yield line
 
-    return MagicMock(status=status, content=_content())
+    return MagicMock(status=status, content_type="text/event-stream", content=_content())
 
 
 async def _collect(data_api: TibberDataAPI, device_ids: list[str] | None = None) -> list[LiveMeasurement]:
@@ -520,6 +520,31 @@ async def test_get_live_event_devices(data_api: TibberDataAPI, monkeypatch: pyte
 
     assert devices == [LiveEventDevice("p1", "tibber pulse"), LiveEventDevice("w1", "watty")]
     mocked.assert_awaited_once_with("GET", "/v1/homes/h1/live-events/devices")
+
+
+@pytest.mark.asyncio
+async def test_get_live_event_devices_sorts_by_id(data_api: TibberDataAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Devices come sorted by id, so a home's first devices are the same on every discovery."""
+    payload = {"devices": [{"id": "w1", "type": "watty"}, {"id": "p1", "type": "tibber pulse"}]}
+    monkeypatch.setattr(data_api, "_make_request", AsyncMock(return_value=payload))
+
+    assert await data_api.get_live_event_devices("h1") == [
+        LiveEventDevice("p1", "tibber pulse"),
+        LiveEventDevice("w1", "watty"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_live_events_rejects_a_response_that_is_no_event_stream(data_api: TibberDataAPI) -> None:
+    """A 200 with another content type, such as a proxy's HTML page, is an error instead of an empty stream."""
+    response = _fake_stream_response([_MEASUREMENT])
+    response.content_type = "text/html"
+    _set_stream_response(data_api, response)
+
+    with pytest.raises(RetryableHttpExceptionError, match="text/html"):
+        await _collect(data_api)
+
+    response.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio

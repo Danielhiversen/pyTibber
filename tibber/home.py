@@ -17,6 +17,7 @@ from .gql_queries import (
     HISTORIC_DATA_DATE,
     UPDATE_INFO,
 )
+from .live_events import MAX_LIVE_EVENT_DEVICES
 from .live_stream import LiveStream
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 
     from . import Tibber
     from .data_api import PriceInterval
-    from .live_events import LiveEventDevice, LiveMeasurement
+    from .live_events import LiveEventDevice, LiveMeasurement, LiveStreamState
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -416,6 +417,8 @@ class TibberHome:
         callback: Callable[[LiveMeasurement], None],
         *,
         on_error: Callable[[Exception], None] | None = None,
+        on_state_change: Callable[[LiveStreamState], None] | None = None,
+        max_devices: int = MAX_LIVE_EVENT_DEVICES,
     ) -> None:
         """Stream live measurements from the home's Pulse or Watty in a background task.
 
@@ -423,7 +426,15 @@ class TibberHome:
 
         :param callback: Called with each measurement, enriched when possible.
         :param on_error: Called on stream failures. Unexpected errors are also logged.
+        :param on_state_change: Called when a connection delivers its first measurement, when it ends, also
+            without an error, and when the subscription stops for good. Not called when the subscriber
+            ends the subscription.
+        :param max_devices: How many of the home's devices to stream, one to five. Devices are taken in the
+            order of their IDs, so 1 streams the same device on every connection.
+        :raises ValueError: `max_devices` is not one to five.
         """
+        if not 1 <= max_devices <= MAX_LIVE_EVENT_DEVICES:
+            raise ValueError(f"max_devices must be 1 to {MAX_LIVE_EVENT_DEVICES}")
         while (previous := self._live_stream) is not None and previous.task is not None and not previous.task.done():
             if not previous.stopping:
                 raise RuntimeError("Already subscribed to real time data, call rt_unsubscribe first")
@@ -435,6 +446,8 @@ class TibberHome:
             self._enrich_measurement,
             callback,
             on_error,
+            on_state_change=on_state_change,
+            max_devices=max_devices,
         )
         self._live_stream.start()
 

@@ -26,7 +26,7 @@ from tibber.exceptions import (
     RealTimeConsumptionDisabledError,
     RetryableHttpExceptionError,
 )
-from tibber.live_events import LiveEventDevice, LiveMeasurement
+from tibber.live_events import LiveEventDevice, LiveMeasurement, LiveStreamState
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -609,9 +609,10 @@ async def _run_live_loop(
     home: tibber.TibberHome,
     callback: Callable[[LiveMeasurement], None] | None = None,
     on_error: Callable[[Exception], None] | None = None,
+    **options: Any,  # noqa: ANN401
 ) -> asyncio.Task[None]:
     """Subscribe, wait until the live loop has ended, and return its task."""
-    await home.rt_subscribe(callback or MagicMock(), on_error=on_error)
+    await home.rt_subscribe(callback or MagicMock(), on_error=on_error, **options)
     task = home._live_stream.task  # noqa: SLF001
     await asyncio.wait([task], timeout=1)
     assert task.done()
@@ -788,6 +789,112 @@ async def test_rt_loop_reconnects_without_measurements(
     assert callback.call_count == measurements
     # The timeout backs off like any transient error, and the second connection's measurement resets the backoff.
     assert _delays(sleep) == [1 + 1, 1 + 1]
+
+
+@pytest.mark.usefixtures("discover")
+async def test_rt_loop_slows_down_for_a_silent_meter(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+    """From the third connection in a row without a measurement, the loop waits 15 minutes before the next one."""
+    stream.scripts = [[STAY_OPEN], [STAY_OPEN], [STAY_OPEN], [STAY_OPEN], [_measurement(), STAY_OPEN]]
+
+    with patch("tibber.live_stream.LIVE_NO_MEASUREMENT_TIMEOUT", 0.01), _sleeps(stop_at=5) as sleep:
+        await _run_live_loop(home)
+
+    # The measurement of the fifth connection makes its timeout the first one in a row again.
+    assert _delays(sleep) == [1 + 1, 1 + 2, 900, 900, 1 + 1]
+
+
+async def test_rt_subscribe_max_devices_streams_the_first_devices_only(
+    home: tibber.TibberHome,
+    discover: AsyncMock,
+    stream: _ScriptedStream,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A subscriber that asks for one device gets the home's first device, without a warning about the rest."""
+    discover.return_value = [DEVICE, OTHER_DEVICE]
+    stream.scripts = [[]]
+
+    with caplog.at_level(logging.WARNING), _sleeps(stop_at=1):
+        await _run_live_loop(home, max_devices=1)
+
+    assert stream.device_ids == [[DEVICE.id]]
+    assert "streaming the first" not in caplog.text
+
+
+async def test_rt_subscribe_max_devices_keeps_an_unstreamable_device(
+    home: tibber.TibberHome,
+    discover: AsyncMock,
+    stream: _ScriptedStream,
+) -> None:
+    """A subscriber that asks for one device keeps the first device when it is unstreamable, and retries slowly."""
+    discover.return_value = [DEVICE, OTHER_DEVICE]
+    stream.scripts = [[LiveStreamError("device_not_streamable", transient=False, device_id=DEVICE.id)], []]
+
+    with _sleeps(stop_at=2) as sleep:
+        await _run_live_loop(home, max_devices=1)
+
+    assert stream.device_ids == [[DEVICE.id], [DEVICE.id]]
+    assert _delays(sleep)[0] == 900
+
+
+@pytest.mark.parametrize("max_devices", [0, 6])
+async def test_rt_subscribe_rejects_an_invalid_max_devices(home: tibber.TibberHome, max_devices: int) -> None:
+    """The Data API streams one to five devices per connection."""
+    with pytest.raises(ValueError, match="max_devices"):
+        await home.rt_subscribe(MagicMock(), max_devices=max_devices)
+
+
+@pytest.mark.usefixtures("discover")
+async def test_rt_subscribe_reports_state_changes(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+    """The state callback is told when a connection starts streaming and when it ends, also without an error."""
+    stream.scripts = [[_measurement(), _measurement()], []]
+    states: list[LiveStreamState] = []
+
+    with _sleeps(stop_at=2):
+        await _run_live_loop(home, on_state_change=states.append)
+
+    assert states == [LiveStreamState.STREAMING, LiveStreamState.CONNECTING]
+
+
+@pytest.mark.usefixtures("discover")
+async def test_rt_loop_reports_stopped_after_a_403(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+    """A loop that ends for good reports the error and then that it has stopped."""
+    error = InsufficientScopeError(403, "Forbidden", "HTTP_403")
+    stream.scripts = [[error]]
+    events: list[Exception | LiveStreamState] = []
+
+    with _sleeps(stop_at=1):
+        await _run_live_loop(home, on_error=events.append, on_state_change=events.append)
+
+    assert events == [error, LiveStreamState.STOPPED]
+
+
+@pytest.mark.usefixtures("discover")
+async def test_rt_disconnect_reports_no_state_change(home: tibber.TibberHome, stream: _ScriptedStream) -> None:
+    """A subscriber that ends the subscription itself is not told that the stream has ended."""
+    stream.scripts = [[_measurement(), STAY_OPEN]]
+    states: list[LiveStreamState] = []
+    delivered = asyncio.Event()
+    await home.rt_subscribe(lambda _: delivered.set(), on_state_change=states.append)
+    await asyncio.wait_for(delivered.wait(), timeout=1)
+
+    await home.rt_disconnect()
+
+    assert states == [LiveStreamState.STREAMING]
+
+
+@pytest.mark.usefixtures("discover")
+async def test_rt_on_state_change_exception_does_not_stop_loop(
+    home: tibber.TibberHome,
+    stream: _ScriptedStream,
+) -> None:
+    """A state callback that raises doesn't keep measurements from being delivered."""
+    stream.scripts = [[_measurement()], [_measurement()]]
+    callback = MagicMock()
+
+    with _sleeps(stop_at=2):
+        await _run_live_loop(home, callback, on_state_change=MagicMock(side_effect=ValueError))
+
+    assert callback.call_count == 2
 
 
 @pytest.mark.usefixtures("discover")
@@ -1255,7 +1362,7 @@ def _sse_response(*events: bytes) -> MagicMock:
             for line in event.splitlines(keepends=True):
                 yield line
 
-    return MagicMock(status=200, content=content(), release=MagicMock())
+    return MagicMock(status=200, content_type="text/event-stream", content=content(), release=MagicMock())
 
 
 async def test_rt_loop_refetches_token_each_connect(
