@@ -338,7 +338,7 @@ async def test_rt_disconnect_cancels_home_tasks(monkeypatch: pytest.MonkeyPatch)
     subscribed = [tibber_connection.get_home("a"), tibber_connection.get_home("b")]
     tibber_connection.get_home("c")  # never subscribed
     for home in subscribed:
-        await home.rt_subscribe(MagicMock())
+        await home.subscribe_live_measurements(MagicMock())
     await asyncio.sleep(0)
     assert discovering == ["a", "b"]
 
@@ -371,7 +371,7 @@ async def test_close_connection_stops_live_tasks_first(
 
     monkeypatch.setattr(tibber_connection.data_api, "get_live_event_devices", discover_forever)
     home = tibber_connection.get_home("a")
-    await home.rt_subscribe(MagicMock())
+    await home.subscribe_live_measurements(MagicMock())
     await asyncio.sleep(0)
     if unsubscribe_first:
         home.rt_unsubscribe()

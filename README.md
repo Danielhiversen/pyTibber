@@ -113,7 +113,7 @@ async def run():
         print(devices)
 
         # Starts a background task and returns immediately.
-        await home.rt_subscribe(_callback, on_error=_on_error)
+        await home.subscribe_live_measurements(_callback, on_error=_on_error)
         await asyncio.sleep(60)
 
         await tibber_connection.rt_disconnect()
@@ -124,17 +124,26 @@ asyncio.run(run())
 Without a `refresh_access_token` callback, the static access token expires after about an hour, and live data
 then stops reconnecting successfully.
 
-To migrate from `has_real_time_consumption`, call `await home.update_live_event_devices()`.
-An empty list means no devices are available to this token, which can also indicate a missing
-`data-api-meters-read` scope. When discovery returns multiple devices, the home peak comes from
-hourly consumption data. Individual live measurements still include the device's own estimate.
+`rt_subscribe()` and `has_real_time_consumption` are deprecated. They keep working on top of the Data API,
+so you can upgrade first and migrate after:
+
+- `rt_subscribe()` streams one meter and still calls back with `{"data": {"liveMeasurement": {...}}}` and the
+  GraphQL field names. The timestamp is a `datetime.isoformat()` string in the time zone of the `Tibber`
+  object, `powerReactive` is always None, and a measurement without a timestamp is dropped. Use
+  `subscribe_live_measurements()` instead, which calls back with a `LiveMeasurement`.
+- `has_real_time_consumption` is the GraphQL status of the home after `update_info()`. Use
+  `await home.update_live_event_devices()` instead. An empty list means no devices are available to this
+  token, which can also indicate a missing `data-api-meters-read` scope.
+
+When discovery returns multiple devices, the home peak comes from hourly consumption data. Individual live
+measurements still include the device's own estimate.
 
 `rt_subscription_running` is True only after the first measurement of a connection, and False again
 during each reconnect. Before, it was True while the websocket subscription was up.
 The Data API's live measurement has no `powerReactive`, so `LiveMeasurement` has no field for it.
 
 Each connection discovers the home's live devices and subscribes to the first five, in the order of their
-IDs. Pass `max_devices` to `rt_subscribe` to stream fewer: with `max_devices=1` a home with several meters
+IDs. Pass `max_devices` to `subscribe_live_measurements` to stream fewer: with `max_devices=1` a home with several meters
 always streams the same one, also while that meter is not streamable. The subscription reconnects if the
 stream ends or goes two minutes without a measurement. The optional `on_error` callback receives discovery
 and stream errors. A connection that ends without an error and before its first measurement is only logged,

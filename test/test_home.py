@@ -645,7 +645,7 @@ async def _run_live_loop(
     **options: Any,  # noqa: ANN401
 ) -> asyncio.Task[None]:
     """Subscribe, wait until the live loop has ended, and return its task."""
-    await home.rt_subscribe(callback or MagicMock(), on_error=on_error, **options)
+    await home.subscribe_live_measurements(callback or MagicMock(), on_error=on_error, **options)
     task = home._live_stream.task  # noqa: SLF001
     await asyncio.wait([task], timeout=1)
     assert task.done()
@@ -673,6 +673,63 @@ async def test_rt_subscribe_delivers_enriched_measurement(home: tibber.TibberHom
     assert not home.rt_subscription_running
 
 
+async def test_deprecated_rt_subscribe_delivers_graphql_payloads(
+    home_in_utc_plus_two: tibber.TibberHome,
+    discover: AsyncMock,
+    stream: _ScriptedStream,
+) -> None:
+    """The deprecated rt_subscribe streams one meter and keeps the payload of the GraphQL subscription."""
+    discover.return_value = [DEVICE, OTHER_DEVICE]
+    stream.scripts = [
+        [
+            _measurement(timestamp=None),
+            _measurement(accumulated_consumption_last_hour=0.5, voltage_l1=230.0, signal_strength=-60),
+        ],
+    ]
+    callback = MagicMock()
+
+    with _sleeps(stop_at=1), pytest.deprecated_call(match="rt_subscribe"):
+        await home_in_utc_plus_two.rt_subscribe(callback)
+        await asyncio.wait([home_in_utc_plus_two._live_stream.task], timeout=1)  # noqa: SLF001
+
+    assert stream.device_ids == [[DEVICE.id]]
+    callback.assert_called_once()
+    live_measurement = callback.call_args.args[0]["data"]["liveMeasurement"]
+    assert {key: value for key, value in live_measurement.items() if value is not None} == {
+        "timestamp": "2026-05-06T14:30:00+02:00",
+        "power": 1000.0,
+        "powerProduction": 0.0,
+        "accumulatedConsumptionLastHour": 0.5,
+        "estimatedHourConsumption": 1.0,
+        "voltagePhase1": 230.0,
+        "signalStrength": -60,
+    }
+    assert {"powerReactive", "lastMeterProduction", "currency", "voltagePhase3"} <= live_measurement.keys()
+
+
+@pytest.mark.parametrize(
+    ("home_info", "expected"),
+    [
+        ({"features": {"realTimeConsumptionEnabled": True}}, True),
+        ({"features": {"realTimeConsumptionEnabled": False}}, False),
+        ({"features": {"realTimeConsumptionEnabled": None}}, None),
+        ({}, None),
+    ],
+)
+async def test_deprecated_has_real_time_consumption(
+    home: tibber.TibberHome,
+    mock_websession: MagicMock,
+    home_info: dict[str, Any],
+    expected: bool | None,
+) -> None:
+    """The deprecated has_real_time_consumption is the status of the home info."""
+    mock_websession.post = AsyncMock(return_value=_json_response({"data": {"viewer": {"home": home_info}}}))
+    await home.update_info()
+
+    with pytest.deprecated_call(match="has_real_time_consumption"):
+        assert home.has_real_time_consumption is expected
+
+
 @pytest.mark.usefixtures("discover")
 async def test_rt_resubscribe_waits_for_previous_stream_to_close(
     home: tibber.TibberHome,
@@ -681,15 +738,15 @@ async def test_rt_resubscribe_waits_for_previous_stream_to_close(
     """A home can subscribe again as soon as it unsubscribes from the current stream."""
     stream.scripts = [[_measurement(), STAY_OPEN], [_measurement(), STAY_OPEN]]
     delivered = asyncio.Event()
-    await home.rt_subscribe(lambda _: delivered.set())
+    await home.subscribe_live_measurements(lambda _: delivered.set())
     await asyncio.wait_for(delivered.wait(), timeout=1)
 
     with pytest.raises(RuntimeError, match="rt_unsubscribe"):
-        await home.rt_subscribe(MagicMock())
+        await home.subscribe_live_measurements(MagicMock())
 
     home.rt_unsubscribe()
     delivered.clear()
-    await home.rt_subscribe(lambda _: delivered.set())
+    await home.subscribe_live_measurements(lambda _: delivered.set())
     assert stream.closed == 1
     await asyncio.wait_for(delivered.wait(), timeout=1)
     await home.rt_disconnect()
@@ -701,7 +758,7 @@ async def test_rt_unsubscribe_cancels_task(home: tibber.TibberHome, stream: _Scr
     """rt_unsubscribe stops a running subscription at once and ends the live loop."""
     delivered = asyncio.Event()
     stream.scripts = [[_measurement(), STAY_OPEN]]
-    await home.rt_subscribe(lambda _: delivered.set())
+    await home.subscribe_live_measurements(lambda _: delivered.set())
     await asyncio.wait_for(delivered.wait(), timeout=1)
     assert home.rt_subscription_running
     home.rt_unsubscribe()
@@ -873,7 +930,7 @@ async def test_rt_subscribe_max_devices_keeps_an_unstreamable_device(
 async def test_rt_subscribe_rejects_an_invalid_max_devices(home: tibber.TibberHome, max_devices: int) -> None:
     """The Data API streams one to five devices per connection."""
     with pytest.raises(ValueError, match="max_devices"):
-        await home.rt_subscribe(MagicMock(), max_devices=max_devices)
+        await home.subscribe_live_measurements(MagicMock(), max_devices=max_devices)
 
 
 @pytest.mark.usefixtures("discover")
@@ -907,7 +964,7 @@ async def test_rt_disconnect_reports_no_state_change(home: tibber.TibberHome, st
     stream.scripts = [[_measurement(), STAY_OPEN]]
     states: list[LiveStreamState] = []
     delivered = asyncio.Event()
-    await home.rt_subscribe(lambda _: delivered.set(), on_state_change=states.append)
+    await home.subscribe_live_measurements(lambda _: delivered.set(), on_state_change=states.append)
     await asyncio.wait_for(delivered.wait(), timeout=1)
 
     await home.rt_disconnect()
@@ -1276,7 +1333,7 @@ async def test_rt_loop_403_stops(home: tibber.TibberHome, stream: _ScriptedStrea
     assert not home.rt_subscription_running
 
     # The stopped loop doesn't count as subscribed, so a new one can start.
-    await home.rt_subscribe(MagicMock())
+    await home.subscribe_live_measurements(MagicMock())
     await home.rt_disconnect()
     assert not home.rt_subscription_running
 
@@ -1519,7 +1576,7 @@ async def test_unsubscribe_stops_buffered_measurements(home: tibber.TibberHome, 
         received.append(measurement)
         home.rt_unsubscribe()
 
-    await home.rt_subscribe(unsubscribe)
+    await home.subscribe_live_measurements(unsubscribe)
     await asyncio.sleep(0)
     await home.rt_disconnect()
     assert len(received) == 1
@@ -1529,7 +1586,7 @@ async def test_unsubscribe_stops_buffered_measurements(home: tibber.TibberHome, 
 async def test_disconnect_during_backoff(home: tibber.TibberHome, discover: AsyncMock) -> None:
     discover.return_value = []
     waiting = asyncio.Event()
-    await home.rt_subscribe(MagicMock(), on_error=lambda _: waiting.set())
+    await home.subscribe_live_measurements(MagicMock(), on_error=lambda _: waiting.set())
     await asyncio.wait_for(waiting.wait(), timeout=1)
     await asyncio.wait_for(home.rt_disconnect(), timeout=1)
     discover.assert_awaited_once()
@@ -1562,7 +1619,7 @@ async def test_unsubscribe_during_watchdog_cancellation(
     monkeypatch.setattr(tibber_connection.data_api, "stream_live_events", idle_stream)
     errors = MagicMock()
     with patch("tibber.live_stream.LIVE_NO_MEASUREMENT_TIMEOUT", 0):
-        await home.rt_subscribe(MagicMock(), on_error=errors)
+        await home.subscribe_live_measurements(MagicMock(), on_error=errors)
         await asyncio.wait_for(stopped.wait(), timeout=1)
         await home.rt_disconnect()
     errors.assert_not_called()

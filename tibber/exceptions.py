@@ -10,7 +10,7 @@ class TibberError(Exception):
 class RealTimeConsumptionDisabledError(TibberError):
     """Exception raised when a home has no streamable live devices.
 
-    Passed to the `on_error` callback of `TibberHome.rt_subscribe`. It is not terminal: the loop
+    Passed to the `on_error` callback of `TibberHome.subscribe_live_measurements`. It is not terminal: the loop
     keeps checking for devices and reports this error again until a streamable device appears.
     """
 

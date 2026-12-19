@@ -7,7 +7,7 @@ import json
 import math
 from dataclasses import dataclass, fields
 from enum import StrEnum
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from .exceptions import LiveStreamError
 
@@ -21,7 +21,7 @@ LIVE_RETRY_AFTER_MAX: Final = 3600
 
 
 class LiveStreamState(StrEnum):
-    """What a live subscription is doing, as passed to the `on_state_change` callback of `TibberHome.rt_subscribe`."""
+    """What a live subscription is doing, as passed to the `on_state_change` callback of the subscription."""
 
     CONNECTING = "connecting"
     """The current connection has delivered no measurement yet, or the subscription waits to connect again."""
@@ -136,6 +136,28 @@ def parse_live_measurement(data: object) -> LiveMeasurement | None:
         signal_strength=_parse_int(data.get("signalStrength")),
         **{name: _parse_number(data.get(key)) for name, key in _NUMBER_FIELDS},
     )
+
+
+# The GraphQL names that differ from the camelCase name of the field.
+_GRAPHQL_KEYS: Final = {"voltage_l1": "voltagePhase1", "voltage_l2": "voltagePhase2", "voltage_l3": "voltagePhase3"}
+
+
+def graphql_live_measurement(measurement: LiveMeasurement, time_zone: dt.tzinfo) -> dict[str, Any] | None:
+    """Return the measurement as a GraphQL `liveMeasurement` payload, or None when it has no timestamp.
+
+    The timestamp is in `time_zone`, as GraphQL sent it in the home's. The Data API has no reactive power,
+    so `powerReactive` is None.
+    """
+    if measurement.timestamp is None:
+        return None
+    payload: dict[str, Any] = {
+        _GRAPHQL_KEYS.get(field.name, _camel_case(field.name)): getattr(measurement, field.name)
+        for field in fields(LiveMeasurement)
+        if field.name not in {"device_id", "timestamp"}
+    }
+    payload["timestamp"] = measurement.timestamp.astimezone(time_zone).isoformat()
+    payload["powerReactive"] = None
+    return payload
 
 
 def parse_stream_error(data: str) -> LiveStreamError:
