@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from contextlib import aclosing
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final
@@ -67,6 +68,9 @@ class LiveStream:
         self._enrich = enrich
         self._attempt = 0
         self._previous_unauthorized = False
+        self._device_ids: list[str] = []
+        # Unstreamable devices that are left out of the stream, with the `time.monotonic()` when they are tried again.
+        self._excluded_until: dict[str, float] = {}
         self.streaming = False
         self._callback = callback
         self._on_error = on_error
@@ -126,6 +130,12 @@ class LiveStream:
             raise RealTimeConsumptionDisabledError(
                 f"Home {self._home.home_id} has no live devices, or the token lacks the data-api-meters-read scope",
             )
+        now = time.monotonic()
+        self._excluded_until = {
+            device_id: retry_at for device_id, retry_at in self._excluded_until.items() if retry_at > now
+        }
+        # If only excluded devices are left, they are tried again early.
+        devices = [device for device in devices if device.id not in self._excluded_until] or devices
         if len(devices) > MAX_LIVE_EVENT_DEVICES:
             _LOGGER.warning(
                 "Home %s has %d live devices, streaming the first %d",
@@ -133,8 +143,8 @@ class LiveStream:
                 len(devices),
                 MAX_LIVE_EVENT_DEVICES,
             )
-        device_ids = [device.id for device in devices[:MAX_LIVE_EVENT_DEVICES]]
-        stream = self._data_api.stream_live_events(self._home.home_id, device_ids)
+        self._device_ids = [device.id for device in devices[:MAX_LIVE_EVENT_DEVICES]]
+        stream = self._data_api.stream_live_events(self._home.home_id, self._device_ids)
         try:
             async with aclosing(stream):
                 while not self._stopping:
@@ -144,6 +154,9 @@ class LiveStream:
                     self._attempt = 0
                     self.streaming = True
                     self._dispatch(measurement)
+                    if self._excluded_until and time.monotonic() >= min(self._excluded_until.values()):
+                        # Reconnect to try the excluded device again.
+                        break
         finally:
             self.streaming = False
 
@@ -175,11 +188,21 @@ class LiveStream:
     def _stream_error_delay(self, error: LiveStreamError) -> float:
         if error.code == "evicted":
             return max(error.retry_after or 0, EVICTED_RETRY_DELAY)
+        if error.code == "device_not_streamable" and self._exclude_device(error):
+            return _reconnect_delay(self._attempt)
         if error.retry_after is not None:
             return error.retry_after
         if error.transient and error.code != "device_not_streamable":
             return _reconnect_delay(self._attempt)
         return LIVE_SLOW_RETRY_DELAY
+
+    def _exclude_device(self, error: LiveStreamError) -> bool:
+        """Leave the device of `error` out of the stream for a while, and return whether other devices remain."""
+        if error.device_id not in self._device_ids or len(self._device_ids) == 1:
+            return False
+        delay = LIVE_SLOW_RETRY_DELAY if error.retry_after is None else error.retry_after
+        self._excluded_until[error.device_id] = time.monotonic() + delay
+        return True
 
     async def _next_live_measurement(self, stream: AsyncGenerator[LiveMeasurement, None]) -> LiveMeasurement | None:
         """Return the next measurement of the stream, or None when the stream has ended.
