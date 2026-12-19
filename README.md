@@ -65,8 +65,11 @@ This breaks code that used the GraphQL prices:
   A home that has no prices raises nothing, it just has no `prices`.
 - `update_info()` no longer fetches prices. Call `update_prices()`. Until you do, there is no error:
   `current_price_data()` returns `(None, None, None)` and `current_attributes()` returns `{}`.
-- Removed: `update_info_and_price_info()`, `price_total` and `current_price_rank()`. Use `prices`, `prices_for_day()`,
-  `current_price_interval` and `current_price_data()` instead.
+- Removed: `current_price_rank()`. Use `current_price_data()` instead.
+- Deprecated: `update_info_and_price_info()` and `price_total`. They keep working on top of the Data API prices, so
+  you can upgrade first and migrate after. Use `update_prices()`, `prices`, `prices_for_day()` and
+  `current_price_interval` instead. `price_total` has the 15-minute consumption prices, and its keys are
+  `datetime.isoformat()` strings in the home's time zone, without the milliseconds GraphQL sent.
 - The prices are 15-minute `PriceInterval`s with `PriceDetails` for consumption and production: `price`,
   `subsidized_price`, `third_party_price` and `vat_percent`. The GraphQL `level`, `energy` and `tax` are gone.
 - `get_historic_price_data(start, end, resolution)` takes a time range now, and averages the 15-minute prices per hour,

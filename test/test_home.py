@@ -419,6 +419,39 @@ async def test_current_attributes_without_prices(
         assert home.current_attributes() == {}
 
 
+async def test_price_total_has_the_consumption_prices_by_local_start(home_in_utc_plus_two: tibber.TibberHome) -> None:
+    """The deprecated price_total keeps the shape of the GraphQL prices."""
+    home_in_utc_plus_two.prices = [
+        _interval("2026-05-05T22:00:00+00:00", 0.45),
+        PriceInterval(start=dt.datetime.fromisoformat("2026-05-06T00:15:00+02:00"), production=PriceDetails(price=1.0)),
+        _interval("2026-05-06T00:30:00+02:00", 0.5),
+    ]
+
+    with pytest.deprecated_call(match="price_total"):
+        price_total = home_in_utc_plus_two.price_total
+
+    assert price_total == {"2026-05-06T00:00:00+02:00": 0.45, "2026-05-06T00:30:00+02:00": 0.5}
+
+
+async def test_update_info_and_price_info_updates_the_info_and_the_prices(
+    home_in_utc_plus_two: tibber.TibberHome,
+    mock_websession: MagicMock,
+    frozen_clock: type[FixedDateTime],
+) -> None:
+    """The deprecated update_info_and_price_info still updates both."""
+    info = {"viewer": {"home": {"appNickname": "Home"}}}
+    mock_websession.post = AsyncMock(return_value=_json_response({"data": info}))
+
+    with (
+        patch("tibber.home.dt.datetime", frozen_clock),
+        pytest.deprecated_call(match="update_info_and_price_info"),
+    ):
+        await home_in_utc_plus_two.update_info_and_price_info()
+
+    assert home_in_utc_plus_two.info == info
+    assert home_in_utc_plus_two.prices == [_interval("2026-05-06T00:00:00+02:00", 1.0)]
+
+
 @pytest.mark.parametrize(
     ("resolution", "prices", "expected"),
     [

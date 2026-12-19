@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import logging
+import warnings
 from collections import deque
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
@@ -303,6 +304,20 @@ class TibberHome:
             return
         self.prices = known + new
 
+    async def update_info_and_price_info(self) -> None:
+        """Update the home info and `prices`.
+
+        .. deprecated:: 0.40.0
+            Call `update_info()` and `update_prices()` instead.
+        """
+        warnings.warn(
+            "TibberHome.update_info_and_price_info is deprecated, call update_info and update_prices instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        await self.update_info()
+        await self.update_prices()
+
     @property
     def home_id(self) -> str:
         """Return home id."""
@@ -380,6 +395,24 @@ class TibberHome:
     def prices_for_day(self, day: dt.date) -> list[PriceInterval]:
         """Return the price intervals that start on a day in the home's time zone."""
         return [interval for interval in self.prices if self._local_start(interval).date() == day]
+
+    @property
+    def price_total(self) -> dict[str, float]:
+        """Return the consumption prices of `prices`, by their ISO 8601 start in the home's time zone.
+
+        .. deprecated:: 0.40.0
+            Use `prices` instead.
+        """
+        warnings.warn(
+            "TibberHome.price_total is deprecated, use prices instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return {
+            self._local_start(interval).isoformat(): price
+            for interval in self.prices
+            if (price := interval.consumption_price) is not None
+        }
 
     @property
     def current_price_interval(self) -> PriceInterval | None:
