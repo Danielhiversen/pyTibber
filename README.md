@@ -69,7 +69,8 @@ This breaks code that used the GraphQL prices:
 - Deprecated: `update_info_and_price_info()` and `price_total`. They keep working on top of the Data API prices, so
   you can upgrade first and migrate after. Use `update_prices()`, `prices`, `prices_for_day()` and
   `current_price_interval` instead. `price_total` has the 15-minute consumption prices, and its keys are
-  `datetime.isoformat()` strings in the home's time zone, without the milliseconds GraphQL sent.
+  `datetime.isoformat()` strings in the home's time zone, without the milliseconds GraphQL sent. It can't be assigned
+  anymore.
 - The prices are 15-minute `PriceInterval`s with `PriceDetails` for consumption and production: `price`,
   `subsidized_price`, `third_party_price` and `vat_percent`. The GraphQL `level`, `energy` and `tax` are gone.
 - `get_historic_price_data(start, end, resolution)` takes a time range now, and averages the 15-minute prices per hour,

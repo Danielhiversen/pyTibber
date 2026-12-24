@@ -1572,6 +1572,14 @@ async def test_get_prices_fetches_a_range_that_the_known_prices_lack(
     mock_websession.request.assert_awaited_once()
 
 
+async def test_get_prices_rejects_naive_times(home: tibber.TibberHome) -> None:
+    """The known prices don't hide the error that the Data API client raises for naive times."""
+    home.prices = _price_intervals("2026-01-01T00:00:00+00:00", 8)
+
+    with pytest.raises(ValueError, match="timezone aware"):
+        await home.get_prices(dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 1, 1))  # noqa: DTZ001
+
+
 async def test_current_price_data(
     home: tibber.TibberHome,
     frozen_clock: type[FixedDateTime],
