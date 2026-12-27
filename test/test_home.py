@@ -1146,6 +1146,30 @@ async def test_rt_loop_requests_an_unstreamable_device_again_after_the_slow_dela
     assert stream.closed == 3
 
 
+async def test_rt_loop_short_retry_after_does_not_cut_the_other_devices(
+    home: tibber.TibberHome,
+    discover: AsyncMock,
+    stream: _ScriptedStream,
+) -> None:
+    """A short retryAfter for an unstreamable device doesn't reconnect the other devices every few seconds."""
+    discover.return_value = [DEVICE, OTHER_DEVICE]
+    error = LiveStreamError("device_not_streamable", transient=False, retry_after=1, device_id=OTHER_DEVICE.id)
+    stream.scripts = [[error], [_measurement(), _measurement()]]
+    received: list[LiveMeasurement] = []
+
+    with _sleeps(stop_at=2), patch("tibber.live_stream.time") as clock:
+        clock.monotonic.return_value = 0.0
+
+        def callback(measurement: LiveMeasurement) -> None:
+            received.append(measurement)
+            clock.monotonic.return_value += 2
+
+        await _run_live_loop(home, callback)
+
+    assert stream.device_ids == [[DEVICE.id, OTHER_DEVICE.id], [DEVICE.id]]
+    assert len(received) == 2
+
+
 async def test_rt_loop_uses_current_discovery_when_devices_disappear(
     home: tibber.TibberHome,
     discover: AsyncMock,

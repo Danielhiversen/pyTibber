@@ -242,7 +242,8 @@ class LiveStream:
         """Leave the device of `error` out of the stream for a while, and return whether other devices remain."""
         if error.device_id not in self._device_ids or len(self._device_ids) == 1:
             return False
-        delay = LIVE_SLOW_RETRY_DELAY if error.retry_after is None else error.retry_after
+        # Trying the device again interrupts the other devices, so a short `retry_after` doesn't shorten the wait.
+        delay = max(error.retry_after or 0, LIVE_SLOW_RETRY_DELAY)
         self._excluded_until[error.device_id] = time.monotonic() + delay
         return True
 

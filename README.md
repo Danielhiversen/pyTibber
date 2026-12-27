@@ -160,7 +160,7 @@ subscription ends for good. It is not called when you end the subscription yours
 - Empty discovery and permanent stream errors such as `device_not_streamable` retry after 15 minutes
   by default. If another client takes over the stream (`evicted`), the library waits at least five minutes.
 - When `device_not_streamable` names one of several devices, the library reconnects without that device
-  and tries it again after 15 minutes, which briefly interrupts the stream.
+  and tries it again after 15 minutes, or later if the server asks for it, which briefly interrupts the stream.
 - A meter that is offline keeps its connection open without measurements. From the third such connection
   in a row, the library waits 15 minutes before it connects again.
 - A 200 response that is not an event stream, such as a proxy's HTML page, is reported as a transient error.
