@@ -240,6 +240,59 @@ async def test_update_prices_fetches_a_hole_in_the_known_prices_again(
     assert home_in_utc_plus_two.prices == known + new
 
 
+def _with_production(intervals: list[PriceInterval], price: float | None = 0.5) -> list[PriceInterval]:
+    """Return the intervals with a production price."""
+    return [replace(interval, production=PriceDetails(price=price)) for interval in intervals]
+
+
+@pytest.mark.parametrize(
+    "incomplete",
+    [
+        lambda intervals: intervals,
+        lambda intervals: _with_production(intervals, None),
+        lambda intervals: [replace(interval, consumption=None) for interval in _with_production(intervals)],
+    ],
+    ids=["no_production", "null_production_price", "no_consumption"],
+)
+async def test_update_prices_fetches_a_missing_kind_of_price_again(
+    home_in_utc_plus_two: tibber.TibberHome,
+    tibber_connection: tibber.Tibber,
+    monkeypatch: pytest.MonkeyPatch,
+    frozen_clock: type[FixedDateTime],
+    incomplete: Callable[[list[PriceInterval]], list[PriceInterval]],
+) -> None:
+    """Intervals that lack a kind of price that the home has are fetched again and replaced."""
+    complete = _with_production(_price_intervals("2026-05-06T00:00:00+02:00", 192))
+    today, tomorrow = complete[:96], complete[96:]
+    home_in_utc_plus_two.prices = today + incomplete(_price_intervals("2026-05-07T00:00:00+02:00", 96))
+    get_prices = AsyncMock(return_value=Prices(currency="NOK", intervals=tomorrow))
+    monkeypatch.setattr(tibber_connection.data_api, "get_prices", get_prices)
+
+    with patch("tibber.home.dt.datetime", frozen_clock):
+        await home_in_utc_plus_two.update_prices()
+        await home_in_utc_plus_two.update_prices()
+
+    get_prices.assert_awaited_once()
+    assert get_prices.await_args.args[1] == dt.datetime(2026, 5, 6, 22, 0, tzinfo=dt.UTC)
+    assert home_in_utc_plus_two.prices == complete
+
+
+async def test_get_prices_fetches_a_missing_kind_of_price(
+    home: tibber.TibberHome,
+    mock_websession: MagicMock,
+) -> None:
+    """A range where the known prices lack a kind of price that the home has is not answered from them."""
+    known = _price_intervals("2026-01-01T00:00:00+00:00", 8)
+    home.prices = _with_production(known[:4]) + known[4:]
+    start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+
+    assert await home.get_prices(start, start + dt.timedelta(hours=1)) == home.prices[:4]
+    mock_websession.request.assert_not_awaited()
+
+    await home.get_prices(start, start + dt.timedelta(hours=2))
+    mock_websession.request.assert_awaited_once()
+
+
 async def test_update_prices_counts_the_intervals_of_a_summer_time_change(
     home_in_oslo: tibber.TibberHome,
     tibber_connection: tibber.Tibber,

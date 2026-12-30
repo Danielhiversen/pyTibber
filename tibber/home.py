@@ -251,6 +251,18 @@ class TibberHome:
             self._currency = prices.currency
         return prices.intervals
 
+    def _complete_prices(self) -> list[PriceInterval]:
+        """Return `prices` without the intervals that lack a kind of price, consumption or production, the home has."""
+        has_consumption = any(interval.consumption_price is not None for interval in self.prices)
+        has_production = any(interval.production_price is not None for interval in self.prices)
+        return [
+            interval
+            for interval in self.prices
+            if (interval.consumption_price is not None or not has_consumption)
+            and (interval.production_price is not None or not has_production)
+            and (has_consumption or has_production)
+        ]
+
     def _known_prices(self, start: dt.datetime, end: dt.datetime) -> list[PriceInterval] | None:
         """Return the intervals of `prices` from `start` up to `end`, or None when `prices` lacks one of them."""
         if start.utcoffset() is None or end.utcoffset() is None:
@@ -259,7 +271,7 @@ class TibberHome:
         expected = start.astimezone(dt.UTC)
         if past_interval_start := (expected - _EPOCH) % PRICE_INTERVAL_DURATION:
             expected += PRICE_INTERVAL_DURATION - past_interval_start
-        known = [interval for interval in self.prices if start <= interval.start < end]
+        known = [interval for interval in self._complete_prices() if start <= interval.start < end]
         for interval in known:
             if interval.start != expected:
                 return None
@@ -269,11 +281,12 @@ class TibberHome:
     def _first_unknown_price_start(self, start: dt.datetime) -> dt.datetime:
         """Return the start of the first 15-minute interval from `start` on that `prices` doesn't have.
 
-        A hole in `prices` counts as unknown, so a price that was missed once is fetched again.
+        A hole in `prices`, or an interval that lacks a kind of price the home has, counts as unknown, so a price
+        that was missed once is fetched again.
         """
         # Calculating in UTC keeps the intervals of a day with a change to or from summer time 15 minutes apart.
         expected = start.astimezone(dt.UTC)
-        for interval in self.prices:
+        for interval in self._complete_prices():
             if interval.start < start:
                 continue
             if interval.start != expected:

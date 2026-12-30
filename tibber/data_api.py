@@ -77,6 +77,11 @@ class PriceInterval:
         """Return the consumption price, if available."""
         return self.consumption.price if self.consumption is not None else None
 
+    @property
+    def production_price(self) -> float | None:
+        """Return the production price, if available."""
+        return self.production.price if self.production is not None else None
+
 
 @dataclass(frozen=True, slots=True)
 class Prices:
