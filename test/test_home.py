@@ -1408,7 +1408,10 @@ async def test_rt_loop_unexpected_error_backs_off(
     assert task.cancelled()
     assert errors == [discovery_error, stream_error]
     assert _delays(sleep) == [1 + 1, 1 + 2, 1 + 4]
-    assert [record.exc_info[1] for record in caplog.records] == [discovery_error, stream_error]
+    assert [record.exc_info[1] if record.exc_info else None for record in caplog.records] == [
+        discovery_error,
+        stream_error,
+    ]
 
 
 @pytest.mark.usefixtures("discover")
